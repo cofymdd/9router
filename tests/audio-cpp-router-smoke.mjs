@@ -1,0 +1,164 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const data = await mkdtemp(join(tmpdir(), "9router-audio-smoke-"));
+const password = randomBytes(24).toString("hex");
+const actualUpstream = process.env.AUDIO_CPP_TEST_URL;
+const wav = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+  "sine=frequency=440:sample_rate=48000:duration=0.2", "-f", "wav", "pipe:1"]);
+const pcm = execFileSync("ffmpeg", ["-v", "error", "-f", "wav", "-i", "pipe:0",
+  "-f", "s16le", "pipe:1"], { input: wav });
+let gate;
+let upstreamClosed;
+const fixture = createServer(async (req, res) => {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const bytes = Buffer.concat(chunks);
+  if (req.url === "/v1/audio/transcriptions") {
+    const form = await new Response(bytes, { headers: { "Content-Type": req.headers["content-type"] } }).formData();
+    const file = form.get("file");
+    const audio = file && Buffer.from(await file.arrayBuffer());
+    if (form.get("model") !== "gigaam-e2e-rnnt" || file?.name !== "audio.wav" || audio?.toString("ascii", 0, 4) !== "RIFF" || audio.readUInt32LE(24) !== 24000) {
+      res.writeHead(400).end("Expected normalized WAV and model");
+    } else {
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ text: "fixture transcript" }));
+    }
+    return;
+  }
+  const body = JSON.parse(bytes);
+  if (body.stream_format !== "audio") {
+    res.writeHead(200, { "Content-Type": "audio/wav" });
+    return res.end(wav);
+  }
+  const pending = Promise.withResolvers();
+  gate = pending.resolve;
+  res.once("close", () => { upstreamClosed?.resolve(); pending.resolve(); });
+  res.writeHead(200, { "Content-Type": "application/octet-stream" });
+  res.write(Buffer.concat(Array(6).fill(pcm)));
+  await pending.promise;
+  if (!res.destroyed) res.end(pcm);
+});
+const bind = async (server) => {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server.address().port;
+};
+const upstreamPort = await bind(fixture);
+const reservation = createServer();
+const port = await bind(reservation);
+await new Promise((resolve) => reservation.close(resolve));
+const base = `http://127.0.0.1:${port}`;
+const child = spawn(process.execPath, ["custom-server.js"], {
+  cwd: join(root, ".next", "standalone"),
+  env: { ...process.env, HOSTNAME: "127.0.0.1", PORT: String(port),
+    DATA_DIR: data, INITIAL_PASSWORD: password, NEXT_TELEMETRY_DISABLED: "1" },
+  stdio: ["ignore", "pipe", "pipe"],
+});
+let output = "";
+for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => {
+  output = (output + chunk.toString()).slice(-8000);
+});
+const exited = once(child, "exit");
+let key;
+try {
+  for (let i = 0; ; i++) {
+    if (child.exitCode !== null || i === 100) throw new Error("Isolated 9Router did not start");
+    const health = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(1000) }).catch(() => null);
+    if (health?.ok) { await health.arrayBuffer(); break; }
+    await delay(200);
+  }
+  const request = async (path, body, headers = {}, method = "POST", signal = AbortSignal.timeout(20000)) =>
+    fetch(`${base}${path}`, { method, headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal });
+  const expect = async (response, status) => {
+    assert.equal(response.status, status, response.status === status ? undefined : await response.text());
+    return response;
+  };
+  const login = await expect(await request("/api/auth/login", { password }), 200);
+  const admin = { Cookie: login.headers.getSetCookie()[0].split(";")[0] };
+  await (await expect(await request("/api/settings", { requireApiKey: true }, admin, "PATCH"), 200)).arrayBuffer();
+  key = (await (await expect(await request("/api/keys", { name: "audio-smoke" }, admin), 201)).json()).key;
+  assert.ok(key);
+  const auth = { Authorization: `Bearer ${key}` };
+  const model = "selfhosted-tts/voxcpm2/dasha";
+  const url = actualUpstream ?? `http://127.0.0.1:${upstreamPort}`;
+  const audioCpp = { pcm: { voxcpm2: { sampleRate: 48000, channels: 1 } } };
+  const connection = await (await expect(await request("/api/providers", { provider: "selfhosted-tts", name: "audio-smoke", apiKey: "test-upstream", providerSpecificData: { baseUrl: url, audioCpp } }, admin), 201)).json();
+  const record = await (await expect(await fetch(`${base}/api/providers/${connection.connection.id}`, { headers: admin }), 200)).json();
+  assert.deepEqual((record.connection ?? record).providerSpecificData.audioCpp, audioCpp);
+  const text = actualUpstream ? "Проверка звука. Сегодня хорошая погода. Проверяем, что звук приходит до конца синтеза, а не после него." : "Synthetic audio fixture";
+  const speech = { model, input: text, voice: "dasha" };
+  await (await expect(await request("/v1/audio/speech", speech), 401)).arrayBuffer();
+  await (await expect(await request("/v1/audio/speech", { ...speech, response_format: "pcm", stream_format: "sse" }, auth), 400)).arrayBuffer();
+  let mp3;
+  for (const [format, mime] of [["wav", "audio/wav"], ["pcm", "audio/pcm"], ["mp3", "audio/mpeg"]]) {
+    const response = await expect(await request("/v1/audio/speech", { ...speech, ...(format !== "mp3" && { response_format: format }) }, auth), 200);
+    assert.equal(response.headers.get("content-type"), mime);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (format === "wav") assert.equal(bytes.subarray(0, 4).toString(), "RIFF");
+    if (format === "pcm") {
+      assert.ok(bytes.length > 0 && bytes.length % 2 === 0);
+      if (!actualUpstream) assert.equal(bytes.length, 9600);
+    }
+    if (format === "mp3") {
+      mp3 = bytes;
+      assert.ok(execFileSync("ffmpeg", ["-v", "error", "-f", "mp3", "-i", "pipe:0", "-f", "s16le", "pipe:1"], { input: bytes }).length > 0);
+    }
+    console.log(`${format}: ${bytes.length} bytes (${mime})`);
+  }
+  await (await expect(await request("/api/providers", {
+    provider: "selfhosted-stt", name: "audio-stt-smoke", apiKey: "test-upstream",
+    providerSpecificData: { baseUrl: `${url}/v1/audio/transcriptions`, audioCpp: { normalizeUploads: true } },
+  }, admin), 201)).arrayBuffer();
+  const form = new FormData();
+  form.set("file", new Blob([mp3], { type: "audio/mpeg" }), "probe.mp3");
+  form.set("model", "selfhosted-stt/gigaam-e2e-rnnt");
+  form.set("language", "ru");
+  const transcript = await (await expect(await fetch(`${base}/v1/audio/transcriptions`, {
+    method: "POST", headers: auth, body: form, signal: AbortSignal.timeout(20000),
+  }), 200)).json();
+  if (actualUpstream) assert.match(transcript.text.toLowerCase(), /сегодня хорошая погода/);
+  else assert.equal(transcript.text, "fixture transcript");
+  console.log("transcription: MP3 upload accepted");
+  const openStream = () => request("/v1/audio/speech", { ...speech, response_format: "pcm", stream_format: "audio" }, auth, "POST", AbortSignal.timeout(45000));
+  const start = performance.now();
+  const response = await expect(await openStream(), 200);
+  assert.equal(response.headers.get("content-type"), "audio/pcm");
+  assert.equal(response.headers.get("content-length"), null);
+  const reader = response.body.getReader();
+  const first = await reader.read();
+  assert.ok(!first.done && first.value.length > 0);
+  const firstMs = performance.now() - start;
+  if (!actualUpstream) gate(); // EOF becomes possible only after downstream read the first bytes.
+  let size = first.value.length;
+  for (let chunk; !(chunk = await reader.read()).done;) size += chunk.value.length;
+  assert.equal(size % 2, 0);
+  if (!actualUpstream) {
+    assert.equal(size, 67200);
+    upstreamClosed = Promise.withResolvers();
+    const second = await expect(await openStream(), 200);
+    const cancelled = second.body.getReader();
+    assert.equal((await cancelled.read()).done, false);
+    await cancelled.cancel();
+    await Promise.race([upstreamClosed.promise, delay(3000, null, { ref: false }).then(() => assert.fail("upstream remained open after client cancellation"))]);
+    console.log("cancellation: upstream connection closed");
+  }
+  console.log(`stream: first PCM ${Math.round(firstMs)} ms, EOF ${Math.round(performance.now() - start)} ms, ${size} bytes (${actualUpstream ? "audio.cpp" : "gated fixture"})`);
+} catch (error) {
+  console.error(output.replaceAll(password, "[secret]").replaceAll(key || "[unused]", "[secret]"));
+  throw error;
+} finally {
+  fixture.closeAllConnections();
+  fixture.close();
+  child.kill();
+  await exited;
+  await rm(data, { recursive: true, force: true });
+}

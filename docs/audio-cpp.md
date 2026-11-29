@@ -41,6 +41,8 @@ For audio.cpp model `drama3` with a configured `default_voice_preset`, publish `
 
 Drama 3 returns mono 44.1 kHz S16LE in WAV or raw streaming PCM. For a regular TTS request FFmpeg reads the input rate from the WAV header; the `pcm` map is needed only for raw streaming input because it has no header. The response remains native WAV, real MP3, or mono 24 kHz S16LE PCM, as requested. To verify Drama 3 instead of VoxCPM2, run the live smoke test with `AUDIO_CPP_TEST_MODEL=drama3`.
 
+In Paseo Voice Mode, use the existing OpenAI provider, the verified patched router's `/v1` base URL and its key, and model `selfhosted-tts/drama3`. Keep the GigaAM STT and dictation settings as-is. Read Aloud inherits that TTS URL and model and asks for MP3.
+
 Disable just the patch behavior by setting the relevant connection's `audioCpp` to `null`. An unpatched router ignores the extra metadata.
 
 ## Build, verify, update
@@ -64,10 +66,12 @@ node tests/audio-cpp-router-smoke.mjs
 
 The smoke test starts the production standalone server on a temporary loopback port with its own storage and disposable key. A fixture releases EOF **only after** the client has read the first PCM; it also verifies cancellation, format bytes, API-key enforcement and STT multipart conversion. For an additional live check use `AUDIO_CPP_TEST_URL` pointing to the server root; this generates a synthetic Russian phrase with `voxcpm2/dasha` and transcribes it with `gigaam-e2e-rnnt`.
 
-For the next release, keep the working branch/image intact:
+For upstream upgrades and Docker rollback, follow the [fork maintenance guide](../FORK.md#upgrade-without-overwriting-the-fork).
 
-1. `git fetch origin tag <new-tag>`, create a candidate branch from that exact tag, and cherry-pick the local patch commit. Resolve conflicts on the candidate branch, not the running checkout; review upstream speech changes before reapplying hooks.
-2. Run the tests above, then build a new versioned image from the candidate. Start it separately with disposable data; validate the real audio.cpp route and all client formats before migration. Do not publish a mutable replacement tag or allow automatic pulls from `decolua/9router:latest` to replace the patched image.
-3. On approved cutover, back up the active data and Compose config, pin the exact validated image, and test both speech routes and ordinary chat. Keep the previous image/config/data backup for rollback; an upstream database migration may require restoring its matching data backup too. Move Paseo off the old loopback converter only after its playback and Read Aloud pass.
+## Paseo direct TTS setup
 
-An upstream update can still conflict or change behavior. Pinning prevents silent replacement; the candidate branch and smoke test catch incompatibility before deployment.
+1. Enable the Drama 3 connection settings above and register its model ID in 9Router. Verify that its authenticated API returns real MP3 and raw mono 24 kHz PCM, not WAV with a different MIME type.
+2. In **Settings → Voice**, keep Paseo's built-in OpenAI TTS provider. Set the gateway's `/v1` URL (e.g. `http://127.0.0.1:20128/v1`), its API key and `selfhosted-tts/drama3`. Existing Read Aloud uses these settings even when **Voice Mode is disabled**. Keep the settings but leave the Voice Mode switch off if only Read Aloud is needed.
+3. Set dictation's own OpenAI provider to the same gateway URL and `selfhosted-stt/gigaam-e2e-rnnt` with Russian (`ru`). Verify dictation and Read Aloud in Paseo using synthetic speech. For the playback check, use a new reply generated after the plugin was enabled.
+
+Do not start a separate format converter: the patched Docker container handles format conversion. Read Aloud still buffers a complete MP3 before playback.

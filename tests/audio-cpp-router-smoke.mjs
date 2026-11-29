@@ -13,6 +13,8 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const data = await mkdtemp(join(tmpdir(), "9router-audio-smoke-"));
 const password = randomBytes(24).toString("hex");
 const actualUpstream = process.env.AUDIO_CPP_TEST_URL;
+const drama = process.env.AUDIO_CPP_TEST_MODEL === "drama3";
+const modelId = drama ? "drama3" : "voxcpm2/dasha";
 const wav = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
   "sine=frequency=440:sample_rate=48000:duration=0.2", "-f", "wav", "pipe:1"]);
 const pcm = execFileSync("ffmpeg", ["-v", "error", "-f", "wav", "-i", "pipe:0",
@@ -88,9 +90,11 @@ try {
   key = (await (await expect(await request("/api/keys", { name: "audio-smoke" }, admin), 201)).json()).key;
   assert.ok(key);
   const auth = { Authorization: `Bearer ${key}` };
-  const model = "selfhosted-tts/voxcpm2/dasha";
+  const model = `selfhosted-tts/${modelId}`;
   const url = actualUpstream ?? `http://127.0.0.1:${upstreamPort}`;
-  const audioCpp = { pcm: { voxcpm2: { sampleRate: 48000, channels: 1 } } };
+  const audioCpp = drama
+    ? { useDefaultVoice: ["drama3"], pcm: { drama3: { sampleRate: 44100, channels: 1 } } }
+    : { pcm: { voxcpm2: { sampleRate: 48000, channels: 1 } } };
   const connection = await (await expect(await request("/api/providers", { provider: "selfhosted-tts", name: "audio-smoke", apiKey: "test-upstream", providerSpecificData: { baseUrl: url, audioCpp } }, admin), 201)).json();
   const record = await (await expect(await fetch(`${base}/api/providers/${connection.connection.id}`, { headers: admin }), 200)).json();
   assert.deepEqual((record.connection ?? record).providerSpecificData.audioCpp, audioCpp);

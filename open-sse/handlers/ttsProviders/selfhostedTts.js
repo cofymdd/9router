@@ -36,7 +36,7 @@ export default {
     // address this provider — was the one form that did not work (verified
     // against a live Kokoro through 9router, 2026-08-03).
     let ttsModel = DEFAULT_MODEL;
-    let voice = DEFAULT_VOICE;
+    let voice;
     if (model) {
       const parts = String(model).split("/").filter(Boolean);
       if (parts.length >= 2) {
@@ -52,8 +52,10 @@ export default {
       "Content-Type": "application/json",
       ...(credentials?.apiKey ? { Authorization: `Bearer ${credentials.apiKey}` } : {}),
     };
-    const payload = { model: ttsModel, voice, input: text };
     const config = credentials?.providerSpecificData?.audioCpp;
+    // An omitted voice lets audio.cpp select its configured default reference.
+    const useDefaultVoice = Array.isArray(config?.useDefaultVoice) && config.useDefaultVoice.includes(ttsModel);
+    const payload = { model: ttsModel, voice: voice ?? (useDefaultVoice ? undefined : DEFAULT_VOICE), input: text };
     if (config) return synthesizeAudioCpp(url, headers, payload, responseFormat, config, options);
     if (options?.stream_format !== undefined) {
       throw Object.assign(new Error("Streaming is not configured for this self-hosted TTS connection"), { status: 400 });

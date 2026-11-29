@@ -29,6 +29,18 @@ Use the authenticated 9Router admin API. Do not edit SQLite or send the client A
 - **TTS (`selfhosted-tts`)**: set `audioCpp` to `{"pcm":{"voxcpm2":{"sampleRate":48000,"channels":1}}}`. The `pcm` map describes the *upstream* raw S16LE format by upstream model ID; add an entry only for a streaming model with a verified native rate and channel count. For format conversion without streaming, set `audioCpp` to `{}`. Retain the existing model/voice ID, e.g. `selfhosted-tts/voxcpm2/dasha`. The upstream target is the audio.cpp server root. audio.cpp must run that model in streaming mode; for VoxCPM2, disable `retry_badcase` and use a build that accepts native PCM streaming.
 - **STT (`selfhosted-stt`)**: set `audioCpp` to `{"normalizeUploads":true}` if clients upload non-WAV files. Retain the full upstream `/v1/audio/transcriptions` URL and the existing model ID, e.g. `selfhosted-stt/gigaam-e2e-rnnt`. Conversion reuses 9Router's bounded speech decoder: 25 MiB per upload, 120 s for converted input, WAV/MP3/MOV family/WebM/Ogg/FLAC/AAC demuxers. It emits mono 24 kHz PCM16 WAV for converted inputs; existing WAV files keep their original rate/channels. This is not a promise to normalize every model's STT requirements.
 
+### Drama 3 with a server-side voice preset
+
+For audio.cpp model `drama3` with a configured `default_voice_preset`, publish `selfhosted-tts/drama3` (no `/voice` suffix). On the TTS connection set:
+
+```json
+{"useDefaultVoice":["drama3"],"pcm":{"drama3":{"sampleRate":44100,"channels":1}}}
+```
+
+`useDefaultVoice` is an opt-in list of upstream model IDs. It omits `voice` only for a bare model ID on that list, so audio.cpp can use its own default reference. An explicit `/voice` suffix still wins. Paseo may send OpenAI's `voice` field in the request body; the self-hosted adapter selects the voice from the model ID, not that field. Do not send server-local reference paths to clients.
+
+Drama 3 returns mono 44.1 kHz S16LE in WAV or raw streaming PCM. For a regular TTS request FFmpeg reads the input rate from the WAV header; the `pcm` map is needed only for raw streaming input because it has no header. The response remains native WAV, real MP3, or mono 24 kHz S16LE PCM, as requested. To verify Drama 3 instead of VoxCPM2, run the live smoke test with `AUDIO_CPP_TEST_MODEL=drama3`.
+
 Disable just the patch behavior by setting the relevant connection's `audioCpp` to `null`. An unpatched router ignores the extra metadata.
 
 ## Build, verify, update

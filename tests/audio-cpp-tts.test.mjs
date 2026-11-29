@@ -87,6 +87,21 @@ test("invalid and unconfigured streams fail before reaching the upstream", async
   await assert.rejects(send("pcm", "audio"), { status: 400 });
 });
 
+test("audio.cpp uses the configured default voice for a bare model ID without sending a voice", async (t) => {
+  const seen = [];
+  const wav = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+    "sine=frequency=440:sample_rate=44100:duration=0.1", "-f", "wav", "pipe:1"]);
+  const credentials = await upstream(t, (_request, response, body) => {
+    seen.push(body.voice);
+    response.writeHead(200, { "Content-Type": "audio/wav" });
+    response.end(wav);
+  }, { useDefaultVoice: ["drama3"] });
+  const result = await adapter.synthesize("Test", "drama3", credentials, "pcm");
+  assert.equal((await result.response.arrayBuffer()).byteLength, 4800);
+  await (await adapter.synthesize("Test", "drama3/named", credentials, "wav")).response.arrayBuffer();
+  assert.deepEqual(seen, [undefined, "named"]);
+});
+
 test("an empty upstream PCM stream is not a successful speech response", async (t) => {
   const credentials = await upstream(t, (_request, response) => {
     response.writeHead(200, { "Content-Type": "application/octet-stream" });

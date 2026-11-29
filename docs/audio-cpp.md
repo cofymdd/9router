@@ -12,6 +12,7 @@ Use the same 9Router `/v1` base URL and its existing API key in each client.
 | Read Aloud | `POST /v1/audio/speech`, `response_format: "mp3"` or omit the format | Real MP3, `audio/mpeg` |
 | WAV client | `POST /v1/audio/speech`, `response_format: "wav"` | Native WAV bytes and their original rate/channels |
 | Mastra → LiveKit | `POST /v1/audio/speech`, `response_format: "pcm"`, `stream_format: "audio"` | The same 24 kHz mono PCM16, before synthesis finishes |
+| Dictation / STT | `POST /v1/audio/transcriptions`, multipart `model` and `file` | WAV passes through; other supported containers are decoded to WAV; transcript comes back as before |
 
 Example streaming body:
 
@@ -26,6 +27,7 @@ The current Mastra client needs the router key and model ID in place of the bare
 Use the authenticated 9Router admin API. Do not edit SQLite or send the client API key as the upstream credential. On `PUT /api/providers/<id>`, retain the connection's existing `name` and `baseUrl`; set only the new `providerSpecificData.audioCpp` object. Read the exact connection back and verify that the object persisted.
 
 - **TTS (`selfhosted-tts`)**: set `audioCpp` to `{"pcm":{"voxcpm2":{"sampleRate":48000,"channels":1}}}`. The `pcm` map describes the *upstream* raw S16LE format by upstream model ID; add an entry only for a streaming model with a verified native rate and channel count. For format conversion without streaming, set `audioCpp` to `{}`. Retain the existing model/voice ID, e.g. `selfhosted-tts/voxcpm2/dasha`. The upstream target is the audio.cpp server root. audio.cpp must run that model in streaming mode; for VoxCPM2, disable `retry_badcase` and use a build that accepts native PCM streaming.
+- **STT (`selfhosted-stt`)**: set `audioCpp` to `{"normalizeUploads":true}` if clients upload non-WAV files. Retain the full upstream `/v1/audio/transcriptions` URL and the existing model ID, e.g. `selfhosted-stt/gigaam-e2e-rnnt`. Conversion reuses 9Router's bounded speech decoder: 25 MiB per upload, 120 s for converted input, WAV/MP3/MOV family/WebM/Ogg/FLAC/AAC demuxers. It emits mono 24 kHz PCM16 WAV for converted inputs; existing WAV files keep their original rate/channels. This is not a promise to normalize every model's STT requirements.
 
 Disable just the patch behavior by setting the relevant connection's `audioCpp` to `null`. An unpatched router ignores the extra metadata.
 

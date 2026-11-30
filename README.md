@@ -23,6 +23,8 @@
 
 ---
 
+> This fork adds audio.cpp speech support. See [fork changes, build instructions, and upgrade workflow](FORK.md).
+
 ## 🤔 Why 9Router?
 
 **Stop wasting money, tokens and hitting limits:**

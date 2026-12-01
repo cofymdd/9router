@@ -1,13 +1,40 @@
+import { Buffer } from "node:buffer";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { AUDIO_CPP_FORMATS, OPENAI_PCM } from "../../config/audioCppTts.js";
+import {
+  AUDIO_CPP_FORMATS, AUDIO_CPP_SAMPLE_RATES, AUDIO_CPP_TTS_TIMEOUT_MS,
+  AUDIO_CPP_TTS_MAX_BYTES, AUDIO_CPP_TTS_MAX_ERROR_BYTES, OPENAI_PCM,
+} from "../../config/audioCppTts.js";
+import { audioCppEndpoint } from "../audioCpp.js";
+import { readBounded } from "../codexSttAudio.js";
+
+export default {
+  async synthesize(input, modelId, credentials, format = "mp3", { options } = {}) {
+    const [model, ...preset] = modelId.split("/");
+    const voice = preset.join("/");
+    const headers = { "Content-Type": "application/json" };
+    if (credentials?.apiKey) headers.Authorization = `Bearer ${credentials.apiKey}`;
+    const url = audioCppEndpoint(credentials, "speech");
+    const deadline = AbortSignal.timeout(AUDIO_CPP_TTS_TIMEOUT_MS);
+    const signal = options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+    try {
+      return await synthesizeAudioCpp(url, headers, { model, input, ...(voice && { voice }) },
+        format, credentials.providerSpecificData, { ...options, signal });
+    } catch (error) {
+      if (signal.aborted && signal.reason === deadline.reason) {
+        throw Object.assign(new Error("audio.cpp speech request timed out"), { status: 504 });
+      }
+      throw error;
+    }
+  },
+};
 
 function transcode(body, args, requestSignal) {
   const cancel = new AbortController();
   const signal = requestSignal ? AbortSignal.any([requestSignal, cancel.signal]) : cancel.signal;
-  const ffmpeg = spawn("ffmpeg", ["-v", "error", "-nostdin", ...args], {
+  const ffmpeg = spawn("ffmpeg", ["-v", "error", "-nostdin", "-protocol_whitelist", "pipe", ...args], {
     stdio: ["pipe", "pipe", "ignore"], signal,
   });
   const complete = Promise.all([
@@ -68,12 +95,36 @@ async function requireFirstAudio(audio) {
   });
 }
 
-export async function synthesizeAudioCpp(url, headers, payload, format, config, options) {
+function wrapPcmAsWav(pcm, sampleRate) {
+  // FFmpeg cannot backfill RIFF lengths on a pipe. Wrap the completed PCM instead.
+  const header = Buffer.alloc(44);
+  const blockAlign = OPENAI_PCM.channels * 2;
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + pcm.byteLength, 4);
+  header.write("WAVEfmt ", 8);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(OPENAI_PCM.channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * blockAlign, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(pcm.byteLength, 40);
+  return new Blob([header, pcm]);
+}
+
+async function synthesizeAudioCpp(url, headers, payload, format, config, options) {
   const stream = options?.stream_format;
-  if (!Object.hasOwn(AUDIO_CPP_FORMATS, format) ||
+  const requestedRate = options?.sample_rate;
+  if (typeof format !== "string" || !Object.hasOwn(AUDIO_CPP_FORMATS, format) ||
       (stream !== undefined && (stream !== "audio" || format !== "pcm"))) {
     throw Object.assign(new Error('audio.cpp supports wav, pcm and mp3; streaming requires response_format="pcm" and stream_format="audio"'), { status: 400 });
   }
+  if (requestedRate !== undefined && (format === "mp3" || !AUDIO_CPP_SAMPLE_RATES.includes(requestedRate))) {
+    throw Object.assign(new Error(`sample_rate is only supported for pcm and wav and must be one of: ${AUDIO_CPP_SAMPLE_RATES.join(", ")}`), { status: 400 });
+  }
+  const sampleRate = requestedRate ?? OPENAI_PCM.sampleRate;
 
   const native = Object.hasOwn(config.pcm ?? {}, payload.model) ? config.pcm[payload.model] : undefined;
   if (stream && (!Number.isInteger(native?.sampleRate) || native.sampleRate < 1000 || native.sampleRate > 384000 ||
@@ -87,7 +138,11 @@ export async function synthesizeAudioCpp(url, headers, payload, format, config, 
     body: JSON.stringify({ ...payload, response_format: stream ? "pcm" : "wav", ...(stream && { stream_format: stream }) }),
   });
   if (!upstream.ok) {
-    const error = await upstream.json().catch(() => ({}));
+    const error = await readBounded(upstream.body, AUDIO_CPP_TTS_MAX_ERROR_BYTES, signal, 502)
+      .then((bytes) => JSON.parse(bytes.toString("utf8"))).catch(() => {
+        signal.throwIfAborted();
+        return {};
+      });
     throw Object.assign(new Error(error?.error?.message || `audio.cpp TTS failed: ${upstream.status}`), { status: upstream.status });
   }
 
@@ -97,14 +152,17 @@ export async function synthesizeAudioCpp(url, headers, payload, format, config, 
     throw new Error(`Unexpected audio.cpp speech content type: ${contentType || "missing"}`);
   }
 
-  const pcm = ["-ac", String(OPENAI_PCM.channels), "-ar", String(OPENAI_PCM.sampleRate), "-f", "s16le"];
+  const pcm = ["-ac", String(OPENAI_PCM.channels), "-ar", String(sampleRate), "-f", "s16le"];
   const nativePcm = stream ? ["-f", "s16le", "-ar", String(native.sampleRate), "-ac", String(native.channels)] : ["-f", "wav"];
-  const passthrough = format === "wav" || (stream && native.sampleRate === OPENAI_PCM.sampleRate && native.channels === OPENAI_PCM.channels);
+  const passthrough = (format === "wav" && requestedRate === undefined) ||
+    (stream && native.sampleRate === sampleRate && native.channels === OPENAI_PCM.channels);
   const output = format === "mp3" ? ["-codec:a", "libmp3lame", "-f", "mp3"] : pcm;
   const audio = passthrough ? upstream.body : transcode(upstream.body, [...nativePcm, "-i", "pipe:0", ...output, "pipe:1"], signal);
   const responseHeaders = { "Content-Type": AUDIO_CPP_FORMATS[format], "Access-Control-Allow-Origin": "*" };
   if (stream) return { success: true, response: new Response(await requireFirstAudio(audio), { headers: responseHeaders }) };
-  const bytes = await new Response(audio).arrayBuffer();
+  const wrapWav = format === "wav" && !passthrough;
+  const bytes = await readBounded(audio, AUDIO_CPP_TTS_MAX_BYTES - (wrapWav ? 44 : 0), signal, 502);
   if (!bytes.byteLength) throw new Error("audio.cpp returned no speech audio");
-  return { success: true, response: new Response(bytes, { headers: responseHeaders }) };
+  const body = wrapWav ? wrapPcmAsWav(bytes, sampleRate) : bytes;
+  return { success: true, response: new Response(body, { headers: responseHeaders }) };
 }

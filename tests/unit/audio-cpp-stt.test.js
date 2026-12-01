@@ -8,10 +8,10 @@ const form = (bytes, name) => {
   data.set("language", "ru");
   return data;
 };
-const convert = (formData, normalizeUploads = true) => handleSttCore({
-  provider: "selfhosted-stt", model: "gigaam-e2e-rnnt", formData,
-  credentials: { apiKey: "test", providerSpecificData: { audioCpp: { normalizeUploads } } },
-  sttConfig: { baseUrl: "http://fixture.test/v1/audio/transcriptions", authType: "bearer", format: "openai" },
+const convert = (formData) => handleSttCore({
+  provider: "audio-cpp", model: "gigaam-e2e-rnnt", formData,
+  credentials: { providerSpecificData: { baseUrl: "http://fixture.test/v1/" } },
+  sttConfig: { authType: "apikey", format: "audio-cpp" },
   signal: AbortSignal.timeout(5000),
 });
 
@@ -25,7 +25,9 @@ describe("audio.cpp transcription upload normalization", () => {
       const result = await convert(form(mp3, "speech.mp3"));
       expect(result.success).toBe(true);
       expect(await result.response.json()).toEqual({ text: "fixture" });
-      const { body } = fetch.mock.calls[0][1];
+      const [url, { body, headers }] = fetch.mock.calls[0];
+      expect(url).toBe("http://fixture.test/v1/audio/transcriptions");
+      expect(headers).toEqual({});
       expect(body.get("model")).toBe("gigaam-e2e-rnnt");
       expect(body.get("language")).toBe("ru");
       expect(body.get("file").name).toBe("audio.wav");

@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createErrorResult } from "../utils/error.js";
 import { transcribeGeminiLive } from "./geminiLiveStt.js";
 import { transcribeCodex } from "./codexStt.js";
-import { convertAudio, MAX_AUDIO_BYTES } from "./codexSttAudio.js";
+import { audioCppEndpoint, normalizeAudioCppUpload } from "./audioCpp.js";
 import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 
@@ -297,6 +297,16 @@ export async function handleSttCore({ provider, model, formData, credentials, st
     return transcribeCodex({ formData, credentials, signal, proxyOptions });
   }
 
+  if (cfg.format === "audio-cpp") {
+    try {
+      const baseUrl = audioCppEndpoint(credentials, "transcriptions");
+      const wav = await normalizeAudioCppUpload(file, signal);
+      return await transcribeOpenAICompatible({ ...cfg, baseUrl }, wav, model, credentials?.apiKey, formData, signal);
+    } catch (err) {
+      return createErrorResult(err.status || HTTP_STATUS.BAD_GATEWAY, err.message || "STT request failed");
+    }
+  }
+
   // Per-connection endpoint override. Registry entries carry a fixed baseUrl,
   // which is right for a named cloud service but useless for a self-hosted one
   // whose address only the operator knows. Opt-in: absent unless the connection
@@ -339,17 +349,7 @@ export async function handleSttCore({ provider, model, formData, credentials, st
       case "huggingface-asr": return await transcribeHuggingFace(cfg, file, model, token);
       case "gemini-stt":      return await transcribeGemini(cfg, file, model, token, formData);
       case "elevenlabs-stt":  return await transcribeElevenLabs(cfg, file, model, token, formData);
-      default: {
-        if (provider !== "selfhosted-stt" || credentials?.providerSpecificData?.audioCpp?.normalizeUploads !== true) {
-          return await transcribeOpenAICompatible(cfg, file, model, token, formData);
-        }
-        if (!file.size || typeof file.slice !== "function") return createErrorResult(400, "Missing transcription audio");
-        if (file.size > MAX_AUDIO_BYTES) return createErrorResult(413, "Transcription audio exceeds the upload limit");
-        const header = Buffer.from(await file.slice(0, 12).arrayBuffer());
-        const isWav = header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WAVE";
-        const wav = isWav && /\.wav$/i.test(file.name) ? file : await convertAudio(file, signal);
-        return await transcribeOpenAICompatible(cfg, wav, model, token, formData, signal);
-      }
+      default:                return await transcribeOpenAICompatible(cfg, file, model, token, formData);
     }
   } catch (err) {
     return createErrorResult(err.status || HTTP_STATUS.BAD_GATEWAY, err.message || "STT request failed");

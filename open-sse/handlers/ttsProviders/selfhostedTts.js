@@ -5,14 +5,13 @@
 // (`synthesizeViaConfig` reads `cfg.baseUrl`) and never looks at the connection,
 // which is exactly the limitation this provider exists to lift.
 import { Buffer } from "node:buffer";
-import { synthesizeAudioCpp } from "./audioCppTts.js";
 
 const DEFAULT_BASE_URL = "http://localhost:8880";
 const DEFAULT_MODEL = "kokoro";
 const DEFAULT_VOICE = "af_heart";
 
 export default {
-  async synthesize(text, model, credentials, responseFormat = "mp3", { options } = {}) {
+  async synthesize(text, model, credentials, responseFormat = "mp3") {
     // Accept either providerSpecificData.baseUrl (how the custom embedding and
     // STT providers carry it) or a bare credentials.baseUrl (how the OpenAI TTS
     // adapter does), so a connection configured either way works.
@@ -36,7 +35,7 @@ export default {
     // address this provider — was the one form that did not work (verified
     // against a live Kokoro through 9router, 2026-08-03).
     let ttsModel = DEFAULT_MODEL;
-    let voice;
+    let voice = DEFAULT_VOICE;
     if (model) {
       const parts = String(model).split("/").filter(Boolean);
       if (parts.length >= 2) {
@@ -47,24 +46,18 @@ export default {
       }
     }
 
-    const url = `${base}/v1/audio/speech`;
-    const headers = {
-      "Content-Type": "application/json",
-      ...(credentials?.apiKey ? { Authorization: `Bearer ${credentials.apiKey}` } : {}),
-    };
-    const config = credentials?.providerSpecificData?.audioCpp;
-    // An omitted voice lets audio.cpp select its configured default reference.
-    const useDefaultVoice = Array.isArray(config?.useDefaultVoice) && config.useDefaultVoice.includes(ttsModel);
-    const payload = { model: ttsModel, voice: voice ?? (useDefaultVoice ? undefined : DEFAULT_VOICE), input: text };
-    if (config) return synthesizeAudioCpp(url, headers, payload, responseFormat, config, options);
-    if (options?.stream_format !== undefined) {
-      throw Object.assign(new Error("Streaming is not configured for this self-hosted TTS connection"), { status: 400 });
-    }
-
-    const res = await fetch(url, {
+    const res = await fetch(`${base}/v1/audio/speech`, {
       method: "POST",
-      headers,
-      body: JSON.stringify({ ...payload, response_format: responseFormat }),
+      headers: {
+        "Content-Type": "application/json",
+        ...(credentials?.apiKey ? { Authorization: `Bearer ${credentials.apiKey}` } : {}),
+      },
+      body: JSON.stringify({
+        model: ttsModel,
+        voice,
+        input: text,
+        response_format: responseFormat,
+      }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));

@@ -1,6 +1,6 @@
 # audio.cpp through 9Router
 
-This local patch is based on `v0.5.123` (`5ae63d22847e07042e235b40e1d926b65e509013`). It adds no service, provider ID, dependency, or database migration. Audio normalization is opt-in on each existing connection. The official Dockerfile already installs FFmpeg with `libmp3lame`.
+`audio-cpp` is a built-in TTS and STT provider in this fork. It uses one connection and the existing OpenAI-compatible endpoints; it adds no service, dependency, or database migration. The Dockerfile already installs FFmpeg with `libmp3lame`.
 
 ## Client contract
 
@@ -11,39 +11,40 @@ Use the same 9Router `/v1` base URL and its existing API key in each client.
 | Paseo Voice Mode | `POST /v1/audio/speech`, `response_format: "pcm"` | Mono 24 kHz signed PCM16 little-endian; no WAV header |
 | Read Aloud | `POST /v1/audio/speech`, `response_format: "mp3"` or omit the format | Real MP3, `audio/mpeg` |
 | WAV client | `POST /v1/audio/speech`, `response_format: "wav"` | Native WAV bytes and their original rate/channels |
-| Mastra → LiveKit | `POST /v1/audio/speech`, `response_format: "pcm"`, `stream_format: "audio"` | The same 24 kHz mono PCM16, before synthesis finishes |
+| Mastra → LiveKit | `POST /v1/audio/speech`, `response_format: "pcm"`, `stream_format: "audio"`, `sample_rate: 48000` | Mono 48 kHz PCM16, before synthesis finishes |
 | Dictation / STT | `POST /v1/audio/transcriptions`, multipart `model` and `file` | WAV passes through; other supported containers are decoded to WAV; transcript comes back as before |
 
 Example streaming body:
 
 ```json
-{"model":"selfhosted-tts/voxcpm2/dasha","input":"Test phrase","response_format":"pcm","stream_format":"audio"}
+{"model":"audio-cpp/drama3","input":"Test phrase","response_format":"pcm","stream_format":"audio","sample_rate":48000}
 ```
 
-The current Mastra client needs the router key and model ID in place of the bare `voxcpm2` ID and LiveKit must frame at 24 kHz, not 48 kHz. No client-side transcoder is needed. Paseo Voice Mode and Read Aloud still buffer their own replies; changing the gateway does not change that. Speech SSE, streamed MP3/WAV, and live STT are not implemented. An unsupported `stream_format` returns an error rather than a buffered success. Fallback can happen before the first audio, not after playback starts.
+`sample_rate` is an optional JSON number in Hz, specific to this provider: `8000`, `16000`, `22050`, `24000`, `32000`, `44100`, or `48000`. It applies to buffered or streamed `pcm` and buffered `wav`, not MP3. The output is mono signed PCM16 little-endian, raw for `pcm` and inside a complete RIFF/WAV for `wav`. Without the field, PCM remains 24 kHz mono and WAV passes through unchanged. For streaming PCM, matching native audio skips FFmpeg.
 
-## Enable per connection
+Clients must consume PCM progressively and frame it at the requested rate (24 kHz by default). Speech SSE, streamed MP3/WAV, and live STT are not implemented. Invalid rates and unsupported format combinations return HTTP 400. Fallback can happen before the first audio, not after playback starts.
 
-Use the authenticated 9Router admin API. Do not edit SQLite or send the client API key as the upstream credential. On `PUT /api/providers/<id>`, retain the connection's existing `name` and `baseUrl`; set only the new `providerSpecificData.audioCpp` object. Read the exact connection back and verify that the object persisted.
+Each audio.cpp TTS attempt has a 120-second deadline, including body reads and transcoding. Buffered audio is capped at 16 MiB and upstream error bodies are read at most up to 16 KiB plus one chunk for overflow detection. PCM streaming is not buffered to apply the size cap; it still observes the deadline and client cancellation. Before the response starts, a deadline or oversized audio response surfaces as HTTP 504 or 502 respectively; after PCM has started, a deadline terminates the stream.
 
-- **TTS (`selfhosted-tts`)**: set `audioCpp` to `{"pcm":{"voxcpm2":{"sampleRate":48000,"channels":1}}}`. The `pcm` map describes the *upstream* raw S16LE format by upstream model ID; add an entry only for a streaming model with a verified native rate and channel count. For format conversion without streaming, set `audioCpp` to `{}`. Retain the existing model/voice ID, e.g. `selfhosted-tts/voxcpm2/dasha`. The upstream target is the audio.cpp server root. audio.cpp must run that model in streaming mode; for VoxCPM2, disable `retry_badcase` and use a build that accepts native PCM streaming.
-- **STT (`selfhosted-stt`)**: set `audioCpp` to `{"normalizeUploads":true}` if clients upload non-WAV files. Retain the full upstream `/v1/audio/transcriptions` URL and the existing model ID, e.g. `selfhosted-stt/gigaam-e2e-rnnt`. Conversion reuses 9Router's bounded speech decoder: 25 MiB per upload, 120 s for converted input, WAV/MP3/MOV family/WebM/Ogg/FLAC/AAC demuxers. It emits mono 24 kHz PCM16 WAV for converted inputs; existing WAV files keep their original rate/channels. This is not a promise to normalize every model's STT requirements.
+## Connect and register models
 
-### Drama 3 with a server-side voice preset
-
-For audio.cpp model `drama3` with a configured `default_voice_preset`, publish `selfhosted-tts/drama3` (no `/voice` suffix). On the TTS connection set:
+Use the authenticated admin API, not SQLite. `POST /api/providers`:
 
 ```json
-{"useDefaultVoice":["drama3"],"pcm":{"drama3":{"sampleRate":44100,"channels":1}}}
+{"provider":"audio-cpp","name":"audio.cpp","providerSpecificData":{"baseUrl":"http://audio-host:8080","pcm":{"drama3":{"sampleRate":44100,"channels":1}}}}
 ```
 
-`useDefaultVoice` is an opt-in list of upstream model IDs. It omits `voice` only for a bare model ID on that list, so audio.cpp can use its own default reference. An explicit `/voice` suffix still wins. Paseo may send OpenAI's `voice` field in the request body; the self-hosted adapter selects the voice from the model ID, not that field. Do not send server-local reference paths to clients.
+The base URL may end in `/v1`; the provider appends the modality path. Supply an upstream `apiKey` only if audio.cpp requires it; never reuse the client's router key. `pcm` is needed only for raw streaming. Set each streaming model's **measured native** sample rate and channel count. A buffered request uses the upstream WAV header instead. STT reuses the bounded decoder (25 MiB upload, 120 s for converted input); valid WAV uploads with a `.wav` filename pass unchanged.
 
-Drama 3 returns mono 44.1 kHz S16LE in WAV or raw streaming PCM. For a regular TTS request FFmpeg reads the input rate from the WAV header; the `pcm` map is needed only for raw streaming input because it has no header. The response remains native WAV, real MP3, or mono 24 kHz S16LE PCM, as requested. To verify Drama 3 instead of VoxCPM2, run the live smoke test with `AUDIO_CPP_TEST_MODEL=drama3`.
+Register only the models served by this connection via `POST /api/models/custom`, for example `{"providerAlias":"audio-cpp","id":"drama3","type":"tts"}` and `{"providerAlias":"audio-cpp","id":"gigaam-e2e-rnnt","type":"stt"}`. Verify them in `/v1/models/tts` and `/v1/models/stt`. Model discovery from audio.cpp is not automatic. The built-in dashboard recognizes the provider, but its connection form does not configure the audio.cpp URL; use the admin API.
 
-In Paseo Voice Mode, use the existing OpenAI provider, the verified patched router's `/v1` base URL and its key, and model `selfhosted-tts/drama3`. Keep the GigaAM STT and dictation settings as-is. Read Aloud inherits that TTS URL and model and asks for MP3.
+An unsuffixed ID delegates voice selection to audio.cpp's `default_voice_preset`. To select a named preset use `audio-cpp/drama3/llestock`. The adapter does not forward the OpenAI request body's `voice` field: existing clients may send a generic default that audio.cpp does not recognize. Keep reference files on audio.cpp.
 
-Disable just the patch behavior by setting the relevant connection's `audioCpp` to `null`. An unpatched router ignores the extra metadata.
+## Migration and rollback
+
+1. Keep the current image and back up router data. Start the new image with isolated state first; create the single `audio-cpp` connection and register only the models in the active profile.
+2. Verify formats, streaming and cancellation, and dictation before cutover. At cutover update only model IDs in clients, for example `audio-cpp/drama3` and `audio-cpp/gigaam-e2e-rnnt`. Keep the router URL, key, and dictation language. Read Aloud uses Paseo's configured TTS provider even with Voice Mode off.
+3. Keep the previous image and client model IDs as a rollback pair. Old `selfhosted-*` records are not auto-migrated. This build no longer applies audio.cpp-specific conversion/default handling to them, so an unchanged client is not a valid rollback on the new image.
 
 ## Build, verify, update
 
@@ -64,14 +65,6 @@ npm run build
 node tests/audio-cpp-router-smoke.mjs
 ```
 
-The smoke test starts the production standalone server on a temporary loopback port with its own storage and disposable key. A fixture releases EOF **only after** the client has read the first PCM; it also verifies cancellation, format bytes, API-key enforcement and STT multipart conversion. For an additional live check use `AUDIO_CPP_TEST_URL` pointing to the server root; this generates a synthetic Russian phrase with `voxcpm2/dasha` and transcribes it with `gigaam-e2e-rnnt`.
+The smoke test creates one connection in a temporary standalone build and checks catalog discovery, authentication, both speech routes, and response bytes. The local fixture releases EOF only after the client reads PCM and checks upstream disconnect on cancellation. Set `AUDIO_CPP_TEST_MODEL=drama3` for the server-default-voice case. With `AUDIO_CPP_TEST_URL` it runs against an authorized audio.cpp instance with the matching TTS model and GigaAM profile active.
 
 For upstream upgrades and Docker rollback, follow the [fork maintenance guide](../FORK.md#upgrade-without-overwriting-the-fork).
-
-## Paseo direct TTS setup
-
-1. Enable the Drama 3 connection settings above and register its model ID in 9Router. Verify that its authenticated API returns real MP3 and raw mono 24 kHz PCM, not WAV with a different MIME type.
-2. In **Settings → Voice**, keep Paseo's built-in OpenAI TTS provider. Set the gateway's `/v1` URL (e.g. `http://127.0.0.1:20128/v1`), its API key and `selfhosted-tts/drama3`. Existing Read Aloud uses these settings even when **Voice Mode is disabled**. Keep the settings but leave the Voice Mode switch off if only Read Aloud is needed.
-3. Set dictation's own OpenAI provider to the same gateway URL and `selfhosted-stt/gigaam-e2e-rnnt` with Russian (`ru`). Verify dictation and Read Aloud in Paseo using synthetic speech. For the playback check, use a new reply generated after the plugin was enabled.
-
-Do not start a separate format converter: the patched Docker container handles format conversion. Read Aloud still buffers a complete MP3 before playback.

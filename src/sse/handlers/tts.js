@@ -26,14 +26,6 @@ export async function handleTts(request) {
   } catch {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
   }
-
-  const url = new URL(request.url);
-  const modelStr = body.model;
-  const responseFormat = url.searchParams.get("response_format") || body.response_format || "mp3"; // mp3 (default) | json
-  const language = body.language || ""; // Optional language hint (currently used by Gemini)
-  const style = body.style || ""; // Optional style/voice instructions (e.g. Xiaomi MiMo)
-  log.request("POST", `${url.pathname} | ${modelStr} | format=${responseFormat}${language ? ` | lang=${language}` : ""}`);
-
   const settings = await getSettings();
   if (settings.requireApiKey) {
     const apiKey = extractApiKey(request);
@@ -41,9 +33,21 @@ export async function handleTts(request) {
     const valid = await isValidApiKey(apiKey);
     if (!valid) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
   }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Expected a JSON object");
+  }
+  if (body.response_format !== undefined && typeof body.response_format !== "string") {
+    return errorResponse(HTTP_STATUS.BAD_REQUEST, "response_format must be a string");
+  }
 
-  if (!modelStr) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
-  if (!body.input) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: input");
+  const url = new URL(request.url);
+  const modelStr = body.model;
+  if (typeof modelStr !== "string" || !modelStr.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing or invalid model");
+  if (typeof body.input !== "string" || !body.input.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing or invalid input");
+  const responseFormat = url.searchParams.get("response_format") || body.response_format || "mp3"; // mp3 (default) | json
+  const language = typeof body.language === "string" ? body.language : ""; // Optional language hint (currently used by Gemini)
+  const style = body.style || ""; // Optional style/voice instructions (e.g. Xiaomi MiMo)
+  log.request("POST", `${url.pathname} | ${modelStr} | format=${responseFormat}${language ? ` | lang=${language}` : ""}`);
 
   // Per-key access control: requested target, before combo expansion.
   const keyAccessDenied = await enforceKeyAccess(await getKeyAccessContext(request), modelStr);
@@ -75,9 +79,6 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
   const { provider, model } = modelInfo;
-  if (body.stream_format !== undefined && provider !== "selfhosted-tts") {
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, "This TTS provider does not support stream_format");
-  }
   log.info("ROUTING", `Provider: ${provider}, Voice: ${model}`);
 
   // noAuth providers — no credential needed
@@ -114,7 +115,7 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
 
     log.info("AUTH", `\x1b[32mUsing ${provider} account: ${credentials.connectionName}\x1b[0m`);
 
-    const options = provider === "selfhosted-tts" ? { stream_format: body.stream_format, signal } : body;
+    const options = AI_PROVIDERS[provider]?.ttsConfig?.streaming ? { ...body, signal } : body;
     const result = await handleTtsCore({ provider, model, input: body.input, credentials, responseFormat, language, style, options });
 
     if (result.success) return result.response;

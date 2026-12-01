@@ -14,11 +14,16 @@ git diff v0.5.123..HEAD
 
 | Area | Behavior | Guide |
 | --- | --- | --- |
-| Self-hosted TTS | Audio.cpp can return native WAV, encode MP3, and normalize PCM to 24 kHz mono. Explicit PCM streaming preserves progressive output and cancellation. Drama 3 can use the server-side default voice without breaking explicit named voices. | [audio.cpp configuration and tests](docs/audio-cpp.md) |
-| Self-hosted STT | Opt-in conversion of supported non-WAV uploads to WAV; existing WAV uploads and the transcript response contract are retained. | [audio.cpp configuration and tests](docs/audio-cpp.md#enable-per-connection) |
-| Paseo | Read Aloud uses the existing OpenAI TTS settings, and dictation uses GigaAM. Neither needs an external converter. | [Paseo setup](docs/audio-cpp.md#paseo-direct-tts-setup) |
+| `audio-cpp` | One built-in connection for TTS and STT. Server-side default voice or a named preset from the model ID. PCM defaults to 24 kHz mono; PCM and buffered WAV accept `sample_rate`. Native WAV and MP3 remain available. | [API, configuration, and migration](docs/audio-cpp.md) |
 
-The fork history records the audio.cpp TTS transport and conversion, STT upload conversion, and Drama 3 server-side voice separately. Commit bodies record behavior, implementation and verification. This fork does not contain live Compose data, keys, passwords, voice references, database backups, or build output.
+### Audio request flow
+
+- [Provider registry](open-sse/providers/registry/audio-cpp.js) declares both capabilities. [TTS dispatch](src/sse/handlers/tts.js) validates request types and passes the cancellation signal to the registered adapter; [STT dispatch](open-sse/handlers/sttCore.js) reuses the router's OpenAI-compatible multipart transport. The same saved upstream URL serves both routes. There is no separate proxy or database migration.
+- [TTS adapter](open-sse/handlers/ttsProviders/audioCppTts.js): ordinary requests fetch WAV; native WAV is returned unchanged unless a rate is requested. FFmpeg decodes, resamples, or encodes MP3 as needed. For a resampled WAV, the adapter writes the RIFF header after it knows the PCM length. Streaming requests fetch raw PCM, use the configured upstream rate and channels, and bypass FFmpeg when they match the requested output. The response starts only after the first non-empty chunk; timeout or client disconnect cancels the work.
+- [TTS limits](open-sse/config/audioCppTts.js): 120 seconds per attempt, 16 MiB for buffered audio and 16 KiB for collected upstream error bodies. Raw PCM streams are not collected into a full response buffer. The FFmpeg input is restricted to pipes.
+- [STT adapter](open-sse/handlers/audioCpp.js): uploads with RIFF/WAVE markers and a `.wav` filename pass through; that check does not validate the WAV codec. Other supported files use the existing bounded decoder to produce mono PCM16 WAV. GigaAM, not 9Router, recognizes speech.
+
+Keep audio.cpp-specific rules out of the generic `selfhosted-*` providers. This fork does not contain live Compose data, credentials, voice references, database backups, or build output.
 
 ## Build and test
 
@@ -37,11 +42,14 @@ node --test tests/audio-cpp-tts.test.mjs
 npm --prefix tests test -- unit/audio-cpp-stt.test.js unit/stt-multipart-undici.test.js unit/ollama-local-tts.test.js
 npm run build
 node tests/audio-cpp-router-smoke.mjs
+AUDIO_CPP_TEST_MODEL=drama3 node tests/audio-cpp-router-smoke.mjs
 ```
+
+The loopback fixtures check format bytes, authentication, both model catalogs, 24/48 kHz PCM before upstream EOF, and cancellation. The TTS tests also cover invalid formats, deadlines and oversized buffered output. See [live smoke test and cutover prerequisites](docs/audio-cpp.md#build-verify-update) before deploying; passing these checks does not prove that Paseo has switched or played audio.
 
 ## Upgrade without overwriting the fork
 
 1. Fetch a specific upstream release: `git fetch upstream tag <new-tag>`.
 2. In a clean checkout create a candidate branch from the fork: `git switch -c upgrade/<new-tag> master`. Merge the tag with `git merge <new-tag>`. Resolve conflicts on this branch and avoid keeping a local patch that upstream already implements.
-3. Review `git diff <new-tag>..HEAD`, update the base and compare link above, and run the focused tests. Build a new Docker image and verify the speech paths on a candidate with isolated state before switching production.
+3. Review `git diff <new-tag>..HEAD`, including the registry entry and the dispatch hooks above. Update the base and compare link, then run the focused tests and both smoke profiles. Build a new Docker image and verify the speech paths on a candidate with isolated state before switching production. These checks detect contract changes; they do not guarantee conflict-free merges.
 4. After verification, fast-forward `master` from the tested candidate and `git push origin master`. Do not use GitHub **Sync fork** as a substitute for this check, force-push, or push to `upstream`.

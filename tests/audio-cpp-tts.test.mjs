@@ -3,9 +3,10 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
-import adapter from "../open-sse/handlers/ttsProviders/selfhostedTts.js";
+import adapter from "../open-sse/handlers/ttsProviders/audioCppTts.js";
+import selfhostedTts from "../open-sse/handlers/ttsProviders/selfhostedTts.js";
 
-async function upstream(t, handle, audioCpp = { pcm: { voxcpm2: { sampleRate: 48000, channels: 1 } } }) {
+async function upstream(t, handle, pcm = { voxcpm2: { sampleRate: 48000, channels: 1 } }) {
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -14,8 +15,8 @@ async function upstream(t, handle, audioCpp = { pcm: { voxcpm2: { sampleRate: 48
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => { server.closeAllConnections(); server.close(); });
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  return { providerSpecificData: { baseUrl, audioCpp } };
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1/`;
+  return { providerSpecificData: { baseUrl, pcm } };
 }
 
 test("audio.cpp returns PCM before upstream EOF and cancellation closes the upstream", { timeout: 8000 }, async (t) => {
@@ -70,9 +71,12 @@ for (const format of ["pcm", "wav", "mp3"]) {
 }
 
 test("ordinary self-hosted TTS without opt-in retains its old non-streaming contract", async (t) => {
-  const credentials = await upstream(t, (_request, response) => response.end("legacy"));
-  delete credentials.providerSpecificData.audioCpp;
-  assert.deepEqual(await adapter.synthesize("Test", "kokoro", credentials, "wav"), {
+  const credentials = await upstream(t, (_request, response, body) => {
+    assert.equal(body.voice, "af_heart");
+    response.end("legacy");
+  });
+  credentials.providerSpecificData.audioCpp = {};
+  assert.deepEqual(await selfhostedTts.synthesize("Test", "kokoro", credentials, "wav"), {
     base64: Buffer.from("legacy").toString("base64"), format: "wav",
   });
 });
@@ -83,8 +87,6 @@ test("invalid and unconfigured streams fail before reaching the upstream", async
   for (const [format, stream] of [["pcm", "sse"], ["mp3", "audio"], ["pcm", "audio"], ["json", undefined]]) {
     await assert.rejects(send(format, stream), { status: 400 });
   }
-  delete credentials.providerSpecificData.audioCpp;
-  await assert.rejects(send("pcm", "audio"), { status: 400 });
 });
 
 test("audio.cpp uses the configured default voice for a bare model ID without sending a voice", async (t) => {
@@ -95,8 +97,8 @@ test("audio.cpp uses the configured default voice for a bare model ID without se
     seen.push(body.voice);
     response.writeHead(200, { "Content-Type": "audio/wav" });
     response.end(wav);
-  }, { useDefaultVoice: ["drama3"] });
-  const result = await adapter.synthesize("Test", "drama3", credentials, "pcm");
+  });
+  const result = await adapter.synthesize("Test", "drama3", credentials, "pcm", { options: { voice: "alloy" } });
   assert.equal((await result.response.arrayBuffer()).byteLength, 4800);
   await (await adapter.synthesize("Test", "drama3/named", credentials, "wav")).response.arrayBuffer();
   assert.deepEqual(seen, [undefined, "named"]);
@@ -106,8 +108,129 @@ test("an empty upstream PCM stream is not a successful speech response", async (
   const credentials = await upstream(t, (_request, response) => {
     response.writeHead(200, { "Content-Type": "application/octet-stream" });
     response.end();
-  }, { pcm: { voxcpm2: { sampleRate: 24000, channels: 1 } } });
+  }, { voxcpm2: { sampleRate: 24000, channels: 1 } });
   await assert.rejects(adapter.synthesize("Test", "voxcpm2/dasha", credentials, "pcm", {
     options: { stream_format: "audio" },
   }), /no speech audio/);
 });
+
+test("audio.cpp returns headerless PCM at the requested rate for buffered speech", async (t) => {
+  const wav = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+    "sine=frequency=440:sample_rate=44100:duration=0.1", "-f", "wav", "pipe:1"]);
+  let upstreamBody;
+  const credentials = await upstream(t, (_request, response, body) => {
+    upstreamBody = body;
+    response.writeHead(200, { "Content-Type": "audio/wav" }).end(wav);
+  });
+  const { response } = await adapter.synthesize("Test", "drama3", credentials, "pcm", { options: { sample_rate: 48000 } });
+  const audio = Buffer.from(await response.arrayBuffer());
+  assert.equal(audio.length, 9600);
+  assert.notEqual(audio.toString("ascii", 0, 4), "RIFF");
+  assert.equal(upstreamBody.sample_rate, undefined);
+});
+
+test("audio.cpp rejects invalid sample rates and MP3 overrides before calling upstream", async () => {
+  const credentials = { providerSpecificData: { baseUrl: "http://127.0.0.1:1" } };
+  for (const [format, sample_rate] of [["pcm", 12345], ["pcm", "48000"], ["pcm", null], ["pcm", 48000.5], ["mp3", 48000]]) {
+    await assert.rejects(adapter.synthesize("Test", "drama3", credentials, format, { options: { sample_rate } }), {
+      status: 400,
+      message: /sample_rate/,
+    });
+  }
+});
+
+test("audio.cpp returns a complete RIFF/WAV with the requested rate and exact lengths", async (t) => {
+  const wav = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+    "sine=frequency=440:sample_rate=44100:duration=0.1", "-f", "wav", "pipe:1"]);
+  const credentials = await upstream(t, (_request, response) => {
+    response.writeHead(200, { "Content-Type": "audio/wav" }).end(wav);
+  });
+  const { response } = await adapter.synthesize("Test", "drama3", credentials, "wav", { options: { sample_rate: 16000 } });
+  assert.equal(response.headers.get("content-type"), "audio/wav");
+  const audio = Buffer.from(await response.arrayBuffer());
+  assert.equal(audio.toString("ascii", 0, 4), "RIFF");
+  assert.equal(audio.readUInt32LE(4), audio.length - 8);
+  assert.equal(audio.toString("ascii", 8, 16), "WAVEfmt ");
+  assert.equal(audio.readUInt16LE(20), 1);
+  assert.equal(audio.readUInt16LE(22), 1);
+  assert.equal(audio.readUInt32LE(24), 16000);
+  assert.equal(audio.readUInt32LE(28), 32000);
+  assert.equal(audio.readUInt16LE(34), 16);
+  assert.equal(audio.toString("ascii", 36, 40), "data");
+  assert.equal(audio.readUInt32LE(40), audio.length - 44);
+  assert.equal(audio.length - 44, 3200);
+});
+
+test("matching native PCM is passed through byte for byte before EOF", { timeout: 8000 }, async (t) => {
+  const pcm = Buffer.from([8, 1, 2, 3, 5, 6]);
+  const closed = Promise.withResolvers();
+  const credentials = await upstream(t, (_request, response) => {
+    response.on("close", closed.resolve);
+    response.writeHead(200, { "Content-Type": "application/octet-stream" });
+    response.write(pcm);
+  });
+  const { response } = await adapter.synthesize("Test", "voxcpm2", credentials, "pcm", {
+    options: { stream_format: "audio", sample_rate: 48000, signal: AbortSignal.timeout(5000) },
+  });
+  const reader = response.body.getReader();
+  assert.deepEqual(Buffer.from((await reader.read()).value), pcm);
+  await reader.cancel();
+  await closed.promise;
+});
+
+test("audio.cpp rejects non-string response formats without contacting the upstream", async () => {
+  const credentials = { providerSpecificData: { baseUrl: "http://127.0.0.1:1" } };
+  for (const format of [["wav"], ["mp3"], {}, null]) {
+    await assert.rejects(adapter.synthesize("Test", "drama3", credentials, format, {
+      options: { sample_rate: 48000 },
+    }), { status: 400 });
+  }
+});
+
+test("audio.cpp closes a stalled upstream at the TTS deadline", { timeout: 5000 }, async (t) => {
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+  const closed = Promise.withResolvers();
+  const connected = Promise.withResolvers();
+  const credentials = await upstream(t, (_request, response) => {
+    response.on("close", closed.resolve);
+    connected.resolve();
+  });
+  const request = adapter.synthesize("Test", "drama3", credentials, "wav");
+  const rejected = assert.rejects(request, { status: 504 });
+  await connected.promise;
+  deadline.abort(new DOMException("deadline", "TimeoutError"));
+  await rejected;
+  await closed.promise;
+});
+
+test("audio.cpp rejects an oversized buffered WAV", async (t) => {
+  const credentials = await upstream(t, (_request, response) => {
+    response.writeHead(200, { "Content-Type": "audio/wav" });
+    response.end(Buffer.alloc(16 * 1024 * 1024 + 1));
+  });
+  await assert.rejects(adapter.synthesize("Test", "drama3", credentials, "wav"), { status: 502 });
+});
+
+for (const sample_rate of [24000, 48000]) {
+  test(`audio.cpp terminates a stalled ${sample_rate} Hz stream after its first PCM`, { timeout: 5000 }, async (t) => {
+    const deadline = new AbortController();
+    t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+    const closed = Promise.withResolvers();
+    const credentials = await upstream(t, (_request, response) => {
+      response.on("close", closed.resolve);
+      response.writeHead(200, { "Content-Type": "application/octet-stream" });
+      response.write(Buffer.alloc(48000 * 2, 13));
+    });
+    const { response } = await adapter.synthesize("Test", "voxcpm2", credentials, "pcm", {
+      options: { stream_format: "audio", sample_rate },
+    });
+    const reader = response.body.getReader();
+    assert.ok((await reader.read()).value.byteLength > 0);
+    deadline.abort(new DOMException("deadline", "TimeoutError"));
+    await assert.rejects(async () => {
+      while (!(await reader.read()).done) { /* drain PCM received before the timeout */ }
+    });
+    await closed.promise;
+  });
+}

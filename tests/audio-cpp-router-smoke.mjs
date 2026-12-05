@@ -113,9 +113,15 @@ try {
   await (await expect(await request("/v1/audio/speech", speech), 401)).arrayBuffer();
   await (await expect(await request("/v1/audio/speech", { ...speech, response_format: "pcm", stream_format: "sse" }, auth), 400)).arrayBuffer();
   if (!actualUpstream) {
-    for (const body of [null, [], { ...speech, input: 1 }, { ...speech, model: [] }]) {
+    for (const body of [null, [], { ...speech, input: 1 }, { ...speech, model: [] }, { ...speech, model: "audio-cpp/" }, { ...speech, model: "audio-cpp//drama3" }]) {
       await (await expect(await request("/v1/audio/speech", body, auth), 400)).arrayBuffer();
     }
+    const badStt = new FormData();
+    badStt.set("file", new Blob([wav], { type: "audio/wav" }), "probe.wav");
+    badStt.set("model", "audio-cpp/");
+    await (await expect(await fetch(`${base}/v1/audio/transcriptions`, {
+      method: "POST", headers: auth, body: badStt, signal: AbortSignal.timeout(10000),
+    }), 400)).arrayBuffer();
     for (const response_format of [["wav"], ["mp3"], null, false, 0, { toString: null }]) {
       const badFormat = await expect(await request("/v1/audio/speech", { ...speech, response_format }, auth), 400);
       assert.match(await badFormat.text(), /response_format/);

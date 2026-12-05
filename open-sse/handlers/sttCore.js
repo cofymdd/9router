@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createErrorResult } from "../utils/error.js";
 import { transcribeGeminiLive } from "./geminiLiveStt.js";
 import { transcribeCodex } from "./codexStt.js";
-import { audioCppEndpoint, normalizeAudioCppUpload } from "./audioCpp.js";
+import { audioCppAttemptSignal, audioCppEndpoint, normalizeAudioCppUpload } from "./audioCpp.js";
 import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 
@@ -298,11 +298,15 @@ export async function handleSttCore({ provider, model, formData, credentials, st
   }
 
   if (cfg.format === "audio-cpp") {
+    const sttModel = typeof model === "string" ? model.trim() : "";
+    if (!sttModel) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Missing audio.cpp model ID");
+    const attempt = audioCppAttemptSignal(signal);
     try {
       const baseUrl = audioCppEndpoint(credentials, "transcriptions");
-      const wav = await normalizeAudioCppUpload(file, signal);
-      return await transcribeOpenAICompatible({ ...cfg, baseUrl }, wav, model, credentials?.apiKey, formData, signal);
+      const wav = await normalizeAudioCppUpload(file, attempt.signal);
+      return await transcribeOpenAICompatible({ ...cfg, baseUrl }, wav, sttModel, credentials?.apiKey, formData, attempt.signal);
     } catch (err) {
+      if (attempt.timedOut()) return createErrorResult(HTTP_STATUS.GATEWAY_TIMEOUT, "audio.cpp transcription request timed out");
       return createErrorResult(err.status || HTTP_STATUS.BAD_GATEWAY, err.message || "STT request failed");
     }
   }

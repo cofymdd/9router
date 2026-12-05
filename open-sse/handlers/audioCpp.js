@@ -1,5 +1,15 @@
 import { Buffer } from "node:buffer";
+import { AUDIO_CPP_TTS_TIMEOUT_MS } from "../config/audioCppTts.js";
 import { convertAudio, MAX_AUDIO_BYTES } from "./codexSttAudio.js";
+
+export function audioCppAttemptSignal(signal) {
+  const deadline = AbortSignal.timeout(AUDIO_CPP_TTS_TIMEOUT_MS);
+  const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  return {
+    signal: combined,
+    timedOut: () => deadline.aborted && combined.reason === deadline.reason,
+  };
+}
 
 export function audioCppEndpoint(credentials, path) {
   const baseUrl = credentials?.providerSpecificData?.baseUrl;

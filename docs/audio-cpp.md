@@ -24,7 +24,7 @@ Example streaming body:
 
 Clients must consume PCM progressively and frame it at the requested rate (24 kHz by default). Speech SSE, streamed MP3/WAV, and live STT are not implemented. Invalid rates and unsupported format combinations return HTTP 400. Fallback can happen before the first audio, not after playback starts.
 
-Each audio.cpp TTS attempt has a 120-second deadline, including body reads and transcoding. Buffered audio is capped at 16 MiB and upstream error bodies are read at most up to 16 KiB plus one chunk for overflow detection. PCM streaming is not buffered to apply the size cap; it still observes the deadline and client cancellation. Before the response starts, a deadline or oversized audio response surfaces as HTTP 504 or 502 respectively; after PCM has started, a deadline terminates the stream.
+Each audio.cpp TTS or STT attempt has a 120-second deadline, including body reads and transcoding. Buffered TTS audio is capped at 16 MiB and TTS upstream error bodies are read at most up to 16 KiB plus one chunk for overflow detection. PCM streaming is not buffered to apply the size cap; it still observes the deadline and client cancellation. Before the response starts, a deadline or oversized audio response surfaces as HTTP 504 or 502 respectively; after PCM has started, a deadline terminates the stream.
 
 ## Connect and register models
 

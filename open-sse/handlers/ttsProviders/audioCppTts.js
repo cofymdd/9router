@@ -4,26 +4,27 @@ import { once } from "node:events";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
-  AUDIO_CPP_FORMATS, AUDIO_CPP_SAMPLE_RATES, AUDIO_CPP_TTS_TIMEOUT_MS,
+  AUDIO_CPP_FORMATS, AUDIO_CPP_SAMPLE_RATES,
   AUDIO_CPP_TTS_MAX_BYTES, AUDIO_CPP_TTS_MAX_ERROR_BYTES, OPENAI_PCM,
 } from "../../config/audioCppTts.js";
-import { audioCppEndpoint } from "../audioCpp.js";
+import { audioCppAttemptSignal, audioCppEndpoint } from "../audioCpp.js";
 import { readBounded } from "../codexSttAudio.js";
 
 export default {
   async synthesize(input, modelId, credentials, format = "mp3", { options } = {}) {
-    const [model, ...preset] = modelId.split("/");
-    const voice = preset.join("/");
+    const [rawModel = "", ...preset] = String(modelId ?? "").split("/");
+    const model = rawModel.trim();
+    const voice = preset.join("/").trim();
+    if (!model) throw Object.assign(new Error("Missing audio.cpp model ID"), { status: 400 });
     const headers = { "Content-Type": "application/json" };
     if (credentials?.apiKey) headers.Authorization = `Bearer ${credentials.apiKey}`;
     const url = audioCppEndpoint(credentials, "speech");
-    const deadline = AbortSignal.timeout(AUDIO_CPP_TTS_TIMEOUT_MS);
-    const signal = options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+    const attempt = audioCppAttemptSignal(options?.signal);
     try {
       return await synthesizeAudioCpp(url, headers, { model, input, ...(voice && { voice }) },
-        format, credentials.providerSpecificData, { ...options, signal });
+        format, credentials.providerSpecificData, { ...options, signal: attempt.signal });
     } catch (error) {
-      if (signal.aborted && signal.reason === deadline.reason) {
+      if (attempt.timedOut()) {
         throw Object.assign(new Error("audio.cpp speech request timed out"), { status: 504 });
       }
       throw error;
@@ -35,7 +36,7 @@ function transcode(body, args, requestSignal) {
   const cancel = new AbortController();
   const signal = requestSignal ? AbortSignal.any([requestSignal, cancel.signal]) : cancel.signal;
   const ffmpeg = spawn("ffmpeg", ["-v", "error", "-nostdin", "-protocol_whitelist", "pipe", ...args], {
-    stdio: ["pipe", "pipe", "ignore"], signal,
+    stdio: ["pipe", "pipe", "ignore"], signal, killSignal: "SIGKILL",
   });
   const complete = Promise.all([
     once(ffmpeg, "close").then(([code]) => {
@@ -51,10 +52,15 @@ function transcode(body, args, requestSignal) {
   const reader = Readable.toWeb(ffmpeg.stdout).getReader();
   return new ReadableStream({
     async pull(controller) {
-      const { done, value } = await reader.read();
-      if (!done) return controller.enqueue(value);
-      await complete;
-      controller.close();
+      try {
+        const { done, value } = await reader.read();
+        if (!done) return controller.enqueue(value);
+        await complete;
+        controller.close();
+      } catch (error) {
+        cancel.abort();
+        throw error;
+      }
     },
     async cancel() {
       cancel.abort();
@@ -68,8 +74,8 @@ async function requireFirstAudio(audio) {
   const reader = audio.getReader();
   let first;
   try {
-    first = await reader.read();
-    if (first.done || !first.value.byteLength) throw new Error("audio.cpp returned no speech audio");
+    do { first = await reader.read(); } while (!first.done && !first.value?.byteLength);
+    if (first.done) throw new Error("audio.cpp returned no speech audio");
   } catch (error) {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
@@ -111,7 +117,7 @@ function wrapPcmAsWav(pcm, sampleRate) {
   header.writeUInt16LE(16, 34);
   header.write("data", 36);
   header.writeUInt32LE(pcm.byteLength, 40);
-  return new Blob([header, pcm]);
+  return Buffer.concat([header, pcm], 44 + pcm.byteLength);
 }
 
 async function synthesizeAudioCpp(url, headers, payload, format, config, options) {
@@ -138,12 +144,20 @@ async function synthesizeAudioCpp(url, headers, payload, format, config, options
     body: JSON.stringify({ ...payload, response_format: stream ? "pcm" : "wav", ...(stream && { stream_format: stream }) }),
   });
   if (!upstream.ok) {
-    const error = await readBounded(upstream.body, AUDIO_CPP_TTS_MAX_ERROR_BYTES, signal, 502)
-      .then((bytes) => JSON.parse(bytes.toString("utf8"))).catch(() => {
+    const raw = await readBounded(upstream.body, AUDIO_CPP_TTS_MAX_ERROR_BYTES, signal, 502)
+      .then((bytes) => bytes.toString("utf8").trim())
+      .catch(() => {
         signal.throwIfAborted();
-        return {};
+        return "";
       });
-    throw Object.assign(new Error(error?.error?.message || `audio.cpp TTS failed: ${upstream.status}`), { status: upstream.status });
+    let message = raw;
+    try {
+      const parsed = raw ? JSON.parse(raw) : null;
+      const candidate = [parsed?.error?.message, parsed?.error, parsed?.message]
+        .find((v) => typeof v === "string" && v.trim());
+      if (candidate) message = candidate.trim();
+    } catch { /* non-JSON upstream error body */ }
+    throw Object.assign(new Error(message.slice(0, 500) || `audio.cpp TTS failed: ${upstream.status}`), { status: upstream.status });
   }
 
   const contentType = upstream.headers.get("content-type")?.split(";")[0].trim().toLowerCase();

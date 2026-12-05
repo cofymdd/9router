@@ -76,7 +76,7 @@ export async function handleTts(request) {
 
 async function handleSingleModelTts(body, modelStr, responseFormat, language, style, signal) {
   const modelInfo = await getModelInfo(modelStr);
-  if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
+  if (!modelInfo.provider || !modelInfo.model?.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
   const { provider, model } = modelInfo;
   log.info("ROUTING", `Provider: ${provider}, Voice: ${model}`);
@@ -119,7 +119,7 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
     const result = await handleTtsCore({ provider, model, input: body.input, credentials, responseFormat, language, style, options });
 
     if (result.success) return result.response;
-    if (signal.aborted) return errorResponse(499, "Client closed request");
+    if (signal?.aborted) return errorResponse(499, "Client closed request");
 
     const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model);
     if (shouldFallback) {

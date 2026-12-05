@@ -101,7 +101,15 @@ test("audio.cpp uses the configured default voice for a bare model ID without se
   const result = await adapter.synthesize("Test", "drama3", credentials, "pcm", { options: { voice: "alloy" } });
   assert.equal((await result.response.arrayBuffer()).byteLength, 4800);
   await (await adapter.synthesize("Test", "drama3/named", credentials, "wav")).response.arrayBuffer();
-  assert.deepEqual(seen, [undefined, "named"]);
+  await (await adapter.synthesize("Test", "drama3/  ", credentials, "wav")).response.arrayBuffer();
+  assert.deepEqual(seen, [undefined, "named", undefined]);
+});
+
+test("audio.cpp rejects empty or leading-slash model IDs before calling upstream", async (t) => {
+  const credentials = await upstream(t, () => assert.fail("unexpected upstream request"));
+  for (const modelId of ["", "   ", "/drama3", " /drama3"]) {
+    await assert.rejects(adapter.synthesize("Test", modelId, credentials, "wav"), { status: 400 });
+  }
 });
 
 test("an empty upstream PCM stream is not a successful speech response", async (t) => {
@@ -210,6 +218,28 @@ test("audio.cpp rejects an oversized buffered WAV", async (t) => {
     response.end(Buffer.alloc(16 * 1024 * 1024 + 1));
   });
   await assert.rejects(adapter.synthesize("Test", "drama3", credentials, "wav"), { status: 502 });
+});
+
+test("audio.cpp surfaces bounded JSON and plain-text upstream TTS error messages", async (t) => {
+  const replies = [
+    ["text/plain", "unknown preset: bad"],
+    ["application/json", JSON.stringify({ error: "voice unavailable" })],
+    ["application/json", JSON.stringify({ error: { message: "bad voice" } })],
+    ["application/json", JSON.stringify({ error: { message: { toString: null } }, message: "fallback detail" })],
+    ["application/json", JSON.stringify({ error: { message: "   " }, message: "trimmed fallback" })],
+    ["application/json", JSON.stringify({ error: { message: { code: 42 } } })],
+  ];
+  let idx = 0;
+  const credentials = await upstream(t, (_request, response) => {
+    const [type, body] = replies[idx++];
+    response.writeHead(400, { "Content-Type": type }).end(body);
+  });
+  await assert.rejects(adapter.synthesize("Test", "drama3/bad", credentials, "wav"), { status: 400, message: /unknown preset: bad/ });
+  await assert.rejects(adapter.synthesize("Test", "drama3/bad", credentials, "wav"), { status: 400, message: /voice unavailable/ });
+  await assert.rejects(adapter.synthesize("Test", "drama3/bad", credentials, "wav"), { status: 400, message: /bad voice/ });
+  await assert.rejects(adapter.synthesize("Test", "drama3/bad", credentials, "wav"), { status: 400, message: /fallback detail/ });
+  await assert.rejects(adapter.synthesize("Test", "drama3/bad", credentials, "wav"), { status: 400, message: /trimmed fallback/ });
+  await assert.rejects(adapter.synthesize("Test", "drama3/bad", credentials, "wav"), { status: 400, message: /"code":42/ });
 });
 
 for (const sample_rate of [24000, 48000]) {

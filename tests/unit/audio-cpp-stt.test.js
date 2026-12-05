@@ -8,8 +8,8 @@ const form = (bytes, name) => {
   data.set("language", "ru");
   return data;
 };
-const convert = (formData) => handleSttCore({
-  provider: "audio-cpp", model: "gigaam-e2e-rnnt", formData,
+const convert = (formData, model = "gigaam-e2e-rnnt") => handleSttCore({
+  provider: "audio-cpp", model, formData,
   credentials: { providerSpecificData: { baseUrl: "http://fixture.test/v1/" } },
   sttConfig: { authType: "apikey", format: "audio-cpp" },
   signal: AbortSignal.timeout(5000),
@@ -49,6 +49,65 @@ describe("audio.cpp transcription upload normalization", () => {
       expect(Buffer.from(await fetch.mock.calls[0][1].body.get("file").arrayBuffer())).toEqual(wav);
       expect((await convert(form(Buffer.from("not audio"), "speech.mp3"))).status).toBe(400);
       expect(fetch).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("rejects an empty model ID before normalizing or contacting upstream", async () => {
+    const wav = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+      "sine=frequency=440:sample_rate=16000:duration=0.1", "-f", "wav", "pipe:1"]);
+    const fetch = vi.fn(async () => Response.json({ text: "unexpected" }));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      for (const model of ["", "   "]) {
+        const res = await convert(form(wav, "speech.wav"), model);
+        expect(res.status).toBe(400);
+        expect(res.error).toMatch(/model/i);
+      }
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("times out a stalled audio.cpp transcription at the attempt deadline", async () => {
+    const wav = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+      "sine=frequency=440:sample_rate=16000:duration=0.1", "-f", "wav", "pipe:1"]);
+    const deadline = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+    const fetch = vi.fn((_url, { signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      deadline.abort(new DOMException("deadline", "TimeoutError"));
+    }));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const res = await handleSttCore({
+        provider: "audio-cpp", model: "gigaam-e2e-rnnt", formData: form(wav, "speech.wav"),
+        credentials: { providerSpecificData: { baseUrl: "http://fixture.test/v1/" } },
+        sttConfig: { authType: "apikey", format: "audio-cpp" },
+      });
+      expect(res.status).toBe(504);
+      expect(res.error).toMatch(/timed out/i);
+    } finally {
+      timeoutSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not misclassify client cancellation as an audio.cpp STT deadline timeout", async () => {
+    const wav = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+      "sine=frequency=440:sample_rate=16000:duration=0.1", "-f", "wav", "pipe:1"]);
+    const client = new AbortController();
+    const fetch = vi.fn((_url, { signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      client.abort(new DOMException("client closed", "AbortError"));
+    }));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const res = await handleSttCore({
+        provider: "audio-cpp", model: "gigaam-e2e-rnnt", formData: form(wav, "speech.wav"),
+        credentials: { providerSpecificData: { baseUrl: "http://fixture.test/v1/" } },
+        sttConfig: { authType: "apikey", format: "audio-cpp" },
+        signal: client.signal,
+      });
+      expect(res.status).not.toBe(504);
     } finally { vi.unstubAllGlobals(); }
   });
 });

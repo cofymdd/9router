@@ -51,7 +51,9 @@ An unsuffixed ID delegates voice selection to audio.cpp's `default_voice_preset`
 From a clean checkout of the patch commit, build a versioned candidate image:
 
 ```sh
-docker build --build-arg APP_VERSION=0.5.123-audio-cpp.1 -t 9router-audio:0.5.123-audio-cpp.1 .
+docker build --build-arg APP_VERSION=0.5.128-fork-2.0 \
+  --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+  -t 9router:0.5.128-fork-2.0 .
 ```
 
 Run the tests from the checkout with Node, npm and FFmpeg (with the MP3 encoder) on `PATH`:

@@ -1,13 +1,13 @@
 # cofymdd/9router fork
 
-Upstream: [decolua/9router](https://github.com/decolua/9router). Current base: `v0.5.123` (`5ae63d22847e07042e235b40e1d926b65e509013`). `origin` is this fork; `upstream` is the original repository. Build from this source checkout, not from a deployment directory or the upstream `latest` image.
+Upstream: [decolua/9router](https://github.com/decolua/9router). Current base: `v0.5.128` (`1f3117cd4102fa576654301a7d7f7b207361492b`). `origin` is this fork; `upstream` is the original repository. Build from this source checkout, not from a deployment directory or the upstream `latest` image.
 
-[Compare the fork to its upstream base](https://github.com/cofymdd/9router/compare/5ae63d22847e07042e235b40e1d926b65e509013...master)
+[Compare the fork to its upstream base](https://github.com/cofymdd/9router/compare/1f3117cd4102fa576654301a7d7f7b207361492b...master)
 
 ```sh
-git log --oneline v0.5.123..HEAD
-git diff --stat v0.5.123..HEAD
-git diff v0.5.123..HEAD
+git log --oneline v0.5.128..HEAD
+git diff --stat v0.5.128..HEAD
+git diff v0.5.128..HEAD
 ```
 
 ## Fork changes
@@ -28,7 +28,9 @@ Keep audio.cpp-specific rules out of the generic `selfhosted-*` providers. This 
 ## Build and test
 
 ```sh
-docker build --build-arg APP_VERSION=0.5.123-fork -t 9router:0.5.123-fork .
+docker build --build-arg APP_VERSION=0.5.128-fork-2.0 \
+  --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+  -t 9router:0.5.128-fork-2.0 .
 ```
 
 Use a **new versioned tag** for a candidate if the existing one serves production. The deployment Compose file and persistent `data/` directory belong outside the source checkout. Keep the working image and a consistent data backup before switching versions.

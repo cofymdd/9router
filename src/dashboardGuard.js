@@ -149,7 +149,7 @@ function extractApiKey(request) {
   if (apiKeyHeader) return apiKeyHeader;
   const googleApiKeyHeader = request.headers.get("x-goog-api-key");
   if (googleApiKeyHeader) return googleApiKeyHeader;
-  return request.nextUrl.searchParams?.get("key") || null;
+  return (request.nextUrl ?? new URL(request.url)).searchParams.get("key") || null;
 }
 
 async function hasValidApiKey(request) {
@@ -158,7 +158,7 @@ async function hasValidApiKey(request) {
   return await validateApiKey(apiKey);
 }
 
-async function canAccessPublicLlmApi(request) {
+export async function canAccessPublicLlmApi(request) {
   if (isLocalRequest(request)) return true;
   if (await hasValidCliToken(request)) return true;
   return await hasValidApiKey(request);
@@ -226,6 +226,7 @@ export async function proxy(request) {
   }
 
   if (isPublicLlmApi(pathname)) {
+    if (request.method === "OPTIONS" && /^(?:\/api)?\/v1(?:\/v1)?\/audio\/turn\/?$/.test(pathname)) return NextResponse.next();
     if (await canAccessPublicLlmApi(request)) return NextResponse.next();
     return NextResponse.json({ error: "API key required for remote API access" }, { status: 401 });
   }

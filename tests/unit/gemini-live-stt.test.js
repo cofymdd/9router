@@ -452,7 +452,19 @@ describe("App-layer custom transport resolution (stt.js)", () => {
       const fd = mkFormData();
       fd.set("model", "gemini/probe-sttjs-1");
 
-      const pending = handleStt({ formData: async () => fd });
+      // handleStt now parses the multipart body itself and gates remote access
+      // with the same trusted-peer headers custom-server.js stamps on loopback.
+      const PEER_TOKEN = "gemini-live-stt-local-peer";
+      process.env.NINEROUTER_PEER_TOKEN = PEER_TOKEN;
+      const req = new Request("http://localhost/v1/audio/transcriptions", {
+        method: "POST",
+        body: fd,
+        headers: {
+          "x-9r-peer-token": PEER_TOKEN,
+          "x-9r-real-ip": "127.0.0.1",
+        },
+      });
+      const pending = handleStt(req);
       await vi.waitFor(() => expect(FakeWS.instances.length).toBe(1));
       const ws = FakeWS.instances[0];
       await vi.waitFor(() => expect(ws.sent.length).toBeGreaterThanOrEqual(1)); // setup first
@@ -463,6 +475,7 @@ describe("App-layer custom transport resolution (stt.js)", () => {
       expect(body.text).toBe("hello world");
       expect(fetchCalls).toHaveLength(0);
     } finally {
+      delete process.env.NINEROUTER_PEER_TOKEN;
       vi.doUnmock(LOCALDB);
       vi.doUnmock(AUTH);
     }

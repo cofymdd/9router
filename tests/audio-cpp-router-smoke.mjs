@@ -20,6 +20,7 @@ const wav = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
   `sine=frequency=440:sample_rate=${sampleRate}:duration=0.2`, "-f", "wav", "pipe:1"]);
 const pcm = execFileSync("ffmpeg", ["-v", "error", "-f", "wav", "-i", "pipe:0",
   "-f", "s16le", "pipe:1"], { input: wav });
+const rawPcm = Buffer.from([1, 0, 0xff, 0xff, 2, 0, 0xfe, 0xff]);
 let gate;
 let upstreamClosed;
 const fixture = createServer(async (req, res) => {
@@ -30,7 +31,12 @@ const fixture = createServer(async (req, res) => {
     const form = await new Response(bytes, { headers: { "Content-Type": req.headers["content-type"] } }).formData();
     const file = form.get("file");
     const audio = file && Buffer.from(await file.arrayBuffer());
-    if (form.get("model") !== "gigaam-e2e-rnnt" || file?.name !== "audio.wav" || audio?.toString("ascii", 0, 4) !== "RIFF" || audio.readUInt32LE(24) !== 24000 || req.headers.authorization) {
+    const raw = form.get("response_format") === "json";
+    // Batch uploads normalize to the connection's sttInputRate (16 kHz default);
+    // the raw-PCM body path wraps the same rate and must preserve its samples.
+    if (form.get("model") !== "gigaam-e2e-rnnt" || file?.name !== "audio.wav" || audio?.toString("ascii", 0, 4) !== "RIFF" || req.headers.authorization ||
+        audio.readUInt32LE(24) !== 16000 || audio.readUInt16LE(22) !== 1 ||
+        (raw && !audio.subarray(44).equals(rawPcm))) {
       res.writeHead(400).end("Expected normalized WAV and model");
     } else {
       res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ text: "fixture transcript" }));
@@ -38,8 +44,8 @@ const fixture = createServer(async (req, res) => {
     return;
   }
   const body = JSON.parse(bytes);
-  const expectedVoice = modelId.split("/")[1];
-  if (req.url !== "/v1/audio/speech" || body.model !== modelId.split("/")[0] || body.voice !== expectedVoice || req.headers.authorization) {
+  // Body voice takes precedence over the model suffix.
+  if (req.url !== "/v1/audio/speech" || body.model !== modelId.split("/")[0] || body.voice !== "dasha" || req.headers.authorization) {
     return res.writeHead(400).end("Expected audio.cpp model, voice and no upstream key");
   }
   if (body.stream_format !== "audio") {
@@ -65,7 +71,7 @@ const port = await bind(reservation);
 await new Promise((resolve) => reservation.close(resolve));
 const base = `http://127.0.0.1:${port}`;
 const child = spawn(process.execPath, ["custom-server.js"], {
-  cwd: join(root, ".next", "standalone"),
+  cwd: join(root, process.env.NEXT_DIST_DIR ?? ".next", "standalone"),
   env: { ...process.env, HOSTNAME: "127.0.0.1", PORT: String(port),
     DATA_DIR: data, INITIAL_PASSWORD: password, NEXT_TELEMETRY_DISABLED: "1" },
   stdio: ["ignore", "pipe", "pipe"],
@@ -163,6 +169,19 @@ try {
   if (actualUpstream) assert.match(transcript.text.toLowerCase(), /сегодня хорошая погода/);
   else assert.equal(transcript.text, "fixture transcript");
   console.log("transcription: MP3 upload accepted");
+  const rawStt = (bytes, rate = 24000, headers = auth) => fetch(
+    `${base}/v1/audio/transcriptions?model=audio-cpp%2Fgigaam-e2e-rnnt&sample_rate=${rate}&channels=1`, {
+      method: "POST", headers: { ...headers, "Content-Type": "audio/pcm" }, body: bytes,
+      signal: AbortSignal.timeout(20000),
+    },
+  );
+  if (!actualUpstream) {
+    await (await expect(await rawStt(pcm, 24000, {}), 401)).arrayBuffer();
+    await (await expect(await rawStt(pcm, 123), 400)).arrayBuffer();
+    await (await expect(await rawStt(pcm.subarray(0, 3)), 400)).arrayBuffer();
+    assert.deepEqual(await (await expect(await rawStt(rawPcm, 16000), 200)).json(), { text: "fixture transcript" });
+    console.log("transcription: raw PCM accepted without client-side WAV");
+  }
   for (const sample_rate of [undefined, 48000]) {
     const openStream = () => request("/v1/audio/speech", { ...speech, response_format: "pcm", stream_format: "audio", sample_rate }, auth, "POST", AbortSignal.timeout(45000));
     const start = performance.now();

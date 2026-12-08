@@ -1,6 +1,31 @@
-# 9Router Embeddings Tests
+# 9Router Tests
 
-Unit tests for the `/v1/embeddings` endpoint implementation.
+Unit tests for the `/v1/embeddings` endpoint implementation, plus audio.cpp integration smokes.
+
+## Audio.cpp integration smokes
+
+No extra dependencies. The smoke scripts boot an isolated router (temporary `DATA_DIR`, fresh
+admin password and API key), point one `audio-cpp` connection at a synthetic loopback
+upstream, and never touch production.
+
+| File | What it tests |
+|------|--------------|
+| `audio-cpp-router-smoke.mjs` | Buffered TTS/STT formats, streamed PCM and raw-PCM dictation |
+| `audio-cpp-multipart-smoke.mjs` | Batch file/PCM, batch SSE, live multipart on `/v1/audio/transcriptions`, 44.1 kHz stereo → 16 kHz mono, Smart Turn multipart, TTS voice precedence |
+| `audio-cpp-legacy-smoke.mjs` | Retained raw-PCM batch body and legacy Smart Turn JSON |
+| `audio-cpp-upstream-fixture.mjs` | Synthetic audio.cpp upstream shared by the multipart and legacy smokes (records the exact wire shape) |
+
+```bash
+# after npm run build
+node tests/audio-cpp-router-smoke.mjs
+node tests/audio-cpp-multipart-smoke.mjs
+node tests/audio-cpp-legacy-smoke.mjs
+
+# against source without a build (compiles routes on demand in an isolated dist dir)
+ROUTER_TEST_DEV=1 node tests/audio-cpp-multipart-smoke.mjs
+```
+
+Set `NEXT_DIST_DIR=<dir>` to run any smoke against an isolated standalone build instead of `.next`.
 
 ## Setup
 

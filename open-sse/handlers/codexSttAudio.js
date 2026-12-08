@@ -31,6 +31,16 @@ export async function readBounded(stream, limit, signal, oversizedStatus = 413) 
   }
 }
 
+export function wrapPcm16Wav(pcm, sampleRate, channels) {
+  const header = Buffer.alloc(44);
+  header.write("RIFF"); header.writeUInt32LE(36 + pcm.length, 4); header.write("WAVEfmt ", 8);
+  header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24); header.writeUInt32LE(sampleRate * channels * 2, 28);
+  header.writeUInt16LE(channels * 2, 32); header.writeUInt16LE(16, 34);
+  header.write("data", 36); header.writeUInt32LE(pcm.length, 40);
+  return new Blob([header, pcm], { type: "audio/wav" });
+}
+
 export async function convertAudio(file, signal) {
   const directory = await mkdtemp(join(tmpdir(), "9router-codex-stt-"));
   try {
@@ -58,12 +68,7 @@ export async function convertAudio(file, signal) {
         else resolve(Buffer.concat(chunks, size));
       });
     });
-    const wav = Buffer.alloc(44 + pcm.length);
-    wav.write("RIFF"); wav.writeUInt32LE(wav.length - 8, 4); wav.write("WAVEfmt ", 8);
-    wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
-    wav.writeUInt32LE(24000, 24); wav.writeUInt32LE(48000, 28); wav.writeUInt16LE(2, 32);
-    wav.writeUInt16LE(16, 34); wav.write("data", 36); wav.writeUInt32LE(pcm.length, 40); pcm.copy(wav, 44);
-    return new Blob([wav], { type: "audio/wav" });
+    return wrapPcm16Wav(pcm, 24000, 1);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

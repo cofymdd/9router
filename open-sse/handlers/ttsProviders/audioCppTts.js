@@ -14,7 +14,10 @@ export default {
   async synthesize(input, modelId, credentials, format = "mp3", { options } = {}) {
     const [rawModel = "", ...preset] = String(modelId ?? "").split("/");
     const model = rawModel.trim();
-    const voice = preset.join("/").trim();
+    // A request body voice wins; otherwise the model suffix selects a preset,
+    // and with neither audio.cpp falls back to its configured default voice.
+    const bodyVoice = typeof options?.voice === "string" ? options.voice.trim() : "";
+    const voice = bodyVoice || preset.join("/").trim();
     if (!model) throw Object.assign(new Error("Missing audio.cpp model ID"), { status: 400 });
     const headers = { "Content-Type": "application/json" };
     if (credentials?.apiKey) headers.Authorization = `Bearer ${credentials.apiKey}`;

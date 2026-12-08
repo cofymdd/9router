@@ -2,7 +2,10 @@ import { Buffer } from "node:buffer";
 import { createErrorResult } from "../utils/error.js";
 import { transcribeGeminiLive } from "./geminiLiveStt.js";
 import { transcribeCodex } from "./codexStt.js";
-import { audioCppAttemptSignal, audioCppEndpoint, normalizeAudioCppUpload } from "./audioCpp.js";
+import {
+  audioCppAttemptSignal, audioCppEndpoint, audioCppSttInputRate,
+  isAudioCppRawPcmPart, normalizeAudioCppUpload,
+} from "./audioCpp.js";
 import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 
@@ -240,8 +243,49 @@ async function transcribeHuggingFace(cfg, file, model, token) {
   return jsonResponse({ text: data.text || "" });
 }
 
-// Default: OpenAI/Groq/Whisper-compatible multipart
-async function transcribeOpenAICompatible(cfg, file, model, token, formData, signal) {
+// audio.cpp transcription. The response body is copied through: `stream=true`
+// answers with SSE that never finishes until the transcript is done, so buffering
+// it with res.text() would hold every delta until EOF.
+async function transcribeAudioCpp({ url, headers, file, model, formData, streaming, signal }) {
+  const fd = transcriptionForm(file, model, formData);
+  if (streaming) fd.append("stream", "true");
+  const res = await fetch(url, { method: "POST", headers, body: fd, signal });
+  if (!res.ok) return upstreamError(res);
+  const contentType = res.headers.get("content-type") || "";
+  if (/^text\/event-stream\b/i.test(contentType)) {
+    return {
+      success: true,
+      response: new Response(res.body, {
+        status: res.status,
+        headers: {
+          "Content-Type": contentType,
+          "Cache-Control": "no-store, no-transform",
+          "X-Accel-Buffering": "no",
+          "Access-Control-Allow-Origin": "*",
+        },
+      }),
+    };
+  }
+  if (streaming) {
+    await res.body?.cancel();
+    return createErrorResult(502, "audio.cpp did not return a transcription event stream");
+  }
+  const txt = await res.text();
+  return {
+    success: true,
+    response: new Response(txt, {
+      status: res.status,
+      headers: { "Content-Type": contentType || "application/json", "Access-Control-Allow-Origin": "*" },
+    }),
+  };
+}
+
+function formFlag(formData, name) {
+  const value = formData?.get?.(name);
+  return value === true || value === 1 || value === "true" || value === "1";
+}
+
+function transcriptionForm(file, model, formData) {
   const fd = new FormData();
   fd.append("file", file, file.name || "audio.wav");
   fd.append("model", model);
@@ -249,6 +293,12 @@ async function transcribeOpenAICompatible(cfg, file, model, token, formData, sig
     const v = formData.get(k);
     if (v !== null && v !== undefined && v !== "") fd.append(k, v);
   }
+  return fd;
+}
+
+// Default: OpenAI/Groq/Whisper-compatible multipart
+async function transcribeOpenAICompatible(cfg, file, model, token, formData, signal) {
+  const fd = transcriptionForm(file, model, formData);
   const res = await fetch(cfg.baseUrl, { method: "POST", headers: buildAuthHeaders(cfg, token), body: fd, signal });
   if (!res.ok) return upstreamError(res);
   const ct = res.headers.get("content-type") || "application/json";
@@ -300,13 +350,36 @@ export async function handleSttCore({ provider, model, formData, credentials, st
   if (cfg.format === "audio-cpp") {
     const sttModel = typeof model === "string" ? model.trim() : "";
     if (!sttModel) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Missing audio.cpp model ID");
-    const attempt = audioCppAttemptSignal(signal);
+    // Streaming transcription runs as long as the provider needs; only a stored
+    // upload attempt gets the bounded deadline. Aborting it would truncate SSE.
+    const streaming = formFlag(formData, "stream");
+    const attempt = streaming ? null : audioCppAttemptSignal(signal);
+    const attemptSignal = attempt?.signal ?? signal;
     try {
+      const targetRate = audioCppSttInputRate(credentials?.providerSpecificData);
       const baseUrl = audioCppEndpoint(credentials, "transcriptions");
-      const wav = await normalizeAudioCppUpload(file, attempt.signal);
-      return await transcribeOpenAICompatible({ ...cfg, baseUrl }, wav, sttModel, credentials?.apiKey, formData, attempt.signal);
+      const rawPcm = isAudioCppRawPcmPart(file);
+      const declaredRate = rawPcm ? formData.get("sample_rate") : undefined;
+      if (rawPcm && (declaredRate === null || declaredRate === "")) {
+        return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Raw PCM requires sample_rate");
+      }
+      const wav = await normalizeAudioCppUpload(file, {
+        targetRate,
+        sampleRate: declaredRate,
+        channels: declaredRate === undefined ? undefined : formData.get("channels") ?? 1,
+        signal: attemptSignal,
+      });
+      return await transcribeAudioCpp({
+        url: baseUrl,
+        headers: buildAuthHeaders(cfg, credentials?.apiKey),
+        file: wav,
+        model: sttModel,
+        formData,
+        streaming,
+        signal: attemptSignal,
+      });
     } catch (err) {
-      if (attempt.timedOut()) return createErrorResult(HTTP_STATUS.GATEWAY_TIMEOUT, "audio.cpp transcription request timed out");
+      if (attempt?.timedOut()) return createErrorResult(HTTP_STATUS.GATEWAY_TIMEOUT, "audio.cpp transcription request timed out");
       return createErrorResult(err.status || HTTP_STATUS.BAD_GATEWAY, err.message || "STT request failed");
     }
   }

@@ -14,14 +14,14 @@ git diff v0.5.128..HEAD
 
 | Area | Behavior | Guide |
 | --- | --- | --- |
-| `audio-cpp` | One built-in connection for TTS and STT. Server-side default voice or a named preset from the model ID. PCM defaults to 24 kHz mono; PCM and buffered WAV accept `sample_rate`. Native WAV and MP3 remain available. | [API, configuration, and migration](docs/audio-cpp.md) |
+| `audio-cpp` | One built-in connection for TTS and STT. Voice in the request, a named preset from the model ID, or the server default. Batch and live STT share one multipart route; Smart Turn has a separate route. PCM defaults to 24 kHz mono; PCM and buffered WAV accept `sample_rate`. Native WAV and MP3 remain available. | [API, configuration, and migration](docs/audio-cpp.md) |
 
 ### Audio request flow
 
-- [Provider registry](open-sse/providers/registry/audio-cpp.js) declares both capabilities. [TTS dispatch](src/sse/handlers/tts.js) validates request types and passes the cancellation signal to the registered adapter; [STT dispatch](open-sse/handlers/sttCore.js) reuses the router's OpenAI-compatible multipart transport. The same saved upstream URL serves both routes. There is no separate proxy or database migration.
+- [Provider registry](open-sse/providers/registry/audio-cpp.js) declares both capabilities. [TTS dispatch](src/sse/handlers/tts.js) validates request types and passes the cancellation signal to the registered adapter; [STT dispatch](open-sse/handlers/sttCore.js) shares batch multipart construction with OpenAI-compatible providers. The [live handler](src/sse/handlers/audioCppLive.js) and [Turn route](src/app/api/v1/audio/turn/route.js) keep their transports separate and reuse the connection and audio normalizer. There is no separate proxy or database migration.
 - [TTS adapter](open-sse/handlers/ttsProviders/audioCppTts.js): ordinary requests fetch WAV; native WAV is returned unchanged unless a rate is requested. FFmpeg decodes, resamples, or encodes MP3 as needed. For a resampled WAV, the adapter writes the RIFF header after it knows the PCM length. Streaming requests fetch raw PCM, use the configured upstream rate and channels, and bypass FFmpeg when they match the requested output. The response starts only after the first non-empty chunk; timeout or client disconnect cancels the work.
 - [TTS limits](open-sse/config/audioCppTts.js): 120 seconds per TTS or STT attempt, plus TTS caps of 16 MiB for buffered audio and 16 KiB for collected upstream error bodies. Raw PCM streams are not collected into a full response buffer. The FFmpeg input is restricted to pipes.
-- [STT adapter](open-sse/handlers/audioCpp.js): uploads with RIFF/WAVE markers and a `.wav` filename pass through; that check does not validate the WAV codec. Other supported files use the existing bounded decoder to produce mono PCM16 WAV. GigaAM, not 9Router, recognizes speech.
+- [STT adapter](open-sse/handlers/audioCpp.js): matching PCM16 mono WAV passes through within the size and duration limits. Other supported files use bounded FFmpeg conversion to the configured mono input rate. GigaAM, not 9Router, recognizes speech.
 
 Keep audio.cpp-specific rules out of the generic `selfhosted-*` providers. This fork does not contain live Compose data, credentials, voice references, database backups, or build output.
 
@@ -44,6 +44,8 @@ node --test tests/audio-cpp-tts.test.mjs
 npm --prefix tests test -- unit/audio-cpp-stt.test.js unit/stt-multipart-undici.test.js unit/ollama-local-tts.test.js
 npm run build
 node tests/audio-cpp-router-smoke.mjs
+node tests/audio-cpp-multipart-smoke.mjs
+node tests/audio-cpp-legacy-smoke.mjs
 AUDIO_CPP_TEST_MODEL=drama3 node tests/audio-cpp-router-smoke.mjs
 ```
 

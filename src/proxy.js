@@ -69,5 +69,8 @@ export default async function proxy(request) {
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon\\.ico).*)"],
+  // Proxy clones and drains POST bodies before the route. Transcription paths
+  // (file and live multipart) stream their own bounded uploads and authenticate
+  // inside the handler, including the remote API-key gate.
+  matcher: ["/((?!(?:api/v1|v1/v1|v1)/audio/transcriptions(?:/|$)|_next/static|_next/image|favicon\\.ico).*)"],
 };
